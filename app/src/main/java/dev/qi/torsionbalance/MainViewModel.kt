@@ -14,6 +14,7 @@ import dev.qi.torsionbalance.data.CalibrationValidation
 import dev.qi.torsionbalance.data.ExperimentCsvFormat
 import dev.qi.torsionbalance.data.ExperimentFileInfo
 import dev.qi.torsionbalance.data.ExperimentRecorder
+import dev.qi.torsionbalance.data.RecordingSessionConfig
 import dev.qi.torsionbalance.data.TriggerRunAccumulator
 import dev.qi.torsionbalance.vision.FlashDetector
 import dev.qi.torsionbalance.vision.LedEdge
@@ -111,6 +112,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var trackerRestoredFromStore = false
 
+    @Volatile
+    private var activeRecordingConfig: RecordingSessionConfig? = null
+
     /** ElapsedRealtime when the live LED last transitioned to ON (null when off). */
     private var ledOnSinceElapsedMs: Long? = null
 
@@ -119,18 +123,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             calibrationStore.calibrationFlow.collect { state ->
                 _calibration.value = state
                 hydrateSignSource(state)
-                tracker.setKalmanParams(state.kalmanProcessNoise, state.kalmanMeasurementNoise)
-                tracker.updateConfig(
-                    MarkerTrackLogic.Config(
-                        lostFrameThreshold = state.lostFrameThreshold,
-                        armJumpMaxPx = state.armJumpMaxPx,
-                        refJumpMaxPx = state.refJumpMaxPx,
-                    ),
-                )
-                flashDetector.threshold = state.flashThreshold.toDouble()
+                if (activeRecordingConfig == null) {
+                    applyLiveCalibrationToDetectors(state)
+                }
             }
         }
         refreshExperiments()
+    }
+
+    private fun applyLiveCalibrationToDetectors(state: CalibrationState) {
+        tracker.setKalmanParams(state.kalmanProcessNoise, state.kalmanMeasurementNoise)
+        tracker.updateConfig(
+            MarkerTrackLogic.Config(
+                lostFrameThreshold = state.lostFrameThreshold,
+                armJumpMaxPx = state.armJumpMaxPx,
+                refJumpMaxPx = state.refJumpMaxPx,
+            ),
+        )
+        flashDetector.threshold = state.flashThreshold.toDouble()
+    }
+
+    private fun applySessionConfigToDetectors(session: RecordingSessionConfig) {
+        tracker.setKalmanParams(session.kalmanProcessNoise, session.kalmanMeasurementNoise)
+        tracker.updateConfig(session.toTrackerConfig())
+        flashDetector.threshold = session.flashThreshold.toDouble()
+    }
+
+    private fun isRecordingActive(): Boolean =
+        _appMode.value == AppMode.RECORDING || recorder.isRecording || activeRecordingConfig != null
+
+    private fun rejectIfRecording(): Boolean {
+        if (!isRecordingActive()) return false
+        _statusMessage.value = "Stop recording before changing measurement settings"
+        return true
     }
 
     private fun hydrateSignSource(state: CalibrationState) {
@@ -189,7 +214,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val cal = _calibration.value
         val mode = _appMode.value
-        val ledObs = processLedRoi(gray, cal)
+        val session = activeRecordingConfig
+        val flashRoiX = session?.flashRoiX ?: cal.flashRoiX
+        val flashRoiY = session?.flashRoiY ?: cal.flashRoiY
+        val ledObs = processLedRoi(gray, flashRoiX, flashRoiY)
 
         if (!shouldTrack(cal, mode)) {
             gray.release()
@@ -208,15 +236,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val result = tracker.processFrame(
             gray = gray,
-            mmPerPixel = cal.mmPerPixel,
-            zeroXRelPx = cal.zeroXRelPx,
-            signMultiplier = cal.signMultiplier,
-            armLengthMm = cal.armLengthMm,
-            blobAreaMin = cal.blobAreaMin,
-            blobAreaMax = cal.blobAreaMax,
+            mmPerPixel = session?.mmPerPixel ?: cal.mmPerPixel,
+            zeroXRelPx = session?.zeroXRelPx ?: cal.zeroXRelPx,
+            signMultiplier = session?.signMultiplier ?: cal.signMultiplier,
+            armLengthMm = session?.armLengthMm ?: cal.armLengthMm,
+            blobAreaMin = session?.blobAreaMin ?: cal.blobAreaMin,
+            blobAreaMax = session?.blobAreaMax ?: cal.blobAreaMax,
             timestampMs = timestampMs,
-            refBlobAreaMin = cal.refBlobAreaMin,
-            refBlobAreaMax = cal.refBlobAreaMax,
+            refBlobAreaMin = session?.refBlobAreaMin ?: cal.refBlobAreaMin,
+            refBlobAreaMax = session?.refBlobAreaMax ?: cal.refBlobAreaMax,
         )
 
         gray.release()
@@ -230,7 +258,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (mode == AppMode.RECORDING && recorder.isRecording && captureTs != null) {
-            val ledLogging = cal.flashAutoMark && cal.flashRoiX >= 0
+            val ledLogging = session?.ledLoggingEnabled ?: (cal.flashAutoMark && cal.flashRoiX >= 0)
             val ledOn = if (ledLogging) ledObs?.ledOn else null
             val ledEdge = if (ledLogging) (ledObs?.edge ?: LedEdge.NONE) else LedEdge.NONE
             val hadOpenHold = recorder.hasOpenHold()
@@ -256,7 +284,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val camera = cameraController.captureMetadataFor(captureNs)
             recorder.noteCameraState(timestampMs, frameIndex, camera)
             // LED state must be on every processed frame; sample-rate thinning would drop edges.
-            if (ledLogging || shouldEmitSample(timestampMs)) {
+            val sampleRate = session?.sampleRate ?: cal.sampleRate
+            if (ledLogging || shouldEmitSample(timestampMs, sampleRate)) {
                 recorder.writeSample(result, timestampMs, frameIndex, ledOn, camera)
                 _recordingSampleCount.update { it + 1 }
             }
@@ -266,16 +295,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         handleCalibrationFrame(result)
     }
 
-    private fun processLedRoi(gray: Mat, cal: CalibrationState): LedObservation? {
-        if (cal.flashRoiX < 0) {
+    private fun processLedRoi(gray: Mat, flashRoiX: Int, flashRoiY: Int): LedObservation? {
+        if (flashRoiX < 0) {
             ledOnSinceElapsedMs = null
             _ledMonitor.value = LedMonitorState()
             return null
         }
         val roi = RoiMath.clampRoi(
             gray,
-            cal.flashRoiX.toFloat(),
-            cal.flashRoiY.toFloat(),
+            flashRoiX.toFloat(),
+            flashRoiY.toFloat(),
             FlashDetector.ROI_HALF,
             FlashDetector.ROI_HALF,
         )
@@ -331,8 +360,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun shouldEmitSample(timestampMs: Long): Boolean {
-        val rate = _calibration.value.sampleRate
+    private fun shouldEmitSample(timestampMs: Long, rate: SampleRate): Boolean {
         val intervalMs = when (rate) {
             SampleRate.EVERY_FRAME -> 0L
             SampleRate.HZ_30 -> 33L
@@ -454,7 +482,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val gray = borrowGrayClone()
         val tunedRef = gray?.let { tracker.autoTuneAreaFromTap(it, tapX, tapY) }
         val det = gray?.let { tracker.detectAtPoint(it, tapX, tapY) }
-        val area = if (det != null && det.found && gray != null) {
+        val area = if (det != null && det.found) {
             tracker.measureAreaAt(gray, det.x, det.y)
         } else {
             null
@@ -494,6 +522,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setZero() {
+        if (rejectIfRecording()) return
         val xRel = currentXRelPx() ?: run {
             _statusMessage.value =
                 "Cannot zero — both markers must be visible (green/blue crosses on preview)"
@@ -638,6 +667,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * Persists immediately so overnight baselines can skip the physical nudge.
      */
     fun setSignMultiplier(sign: Double) {
+        if (rejectIfRecording()) return
         val normalized = when {
             sign > 0.0 -> 1.0
             sign < 0.0 -> -1.0
@@ -654,6 +684,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setArmLength(mm: Double): Boolean {
+        if (rejectIfRecording()) return false
         if (!CalibrationValidation.isValidExplicitArmLengthMm(mm)) {
             _statusMessage.value = "Arm length must be a positive number (mm)"
             return false
@@ -723,12 +754,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         lastSampleEmitMs = 0L
         resetMaxDeflection()
+        val session = RecordingSessionConfig.fromCalibration(cal)
+        applySessionConfigToDetectors(session)
+        activeRecordingConfig = session
         val source = _signSource.value.let {
             if (it == SignSource.NONE) SignSource.SAVED else it
         }
         recorder.start(
             name,
-            signMultiplier = cal.signMultiplier,
+            signMultiplier = session.signMultiplier,
             signSource = source,
             camera = cameraController.latestCaptureMetadata(),
         )
@@ -740,6 +774,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopRecording() {
         recorder.stop()
+        activeRecordingConfig = null
+        applyLiveCalibrationToDetectors(_calibration.value)
         _appMode.value = AppMode.LIVE
         refreshExperiments()
         _statusMessage.value = "Recording stopped"
@@ -758,18 +794,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun armFlashRoiTap() {
+        if (rejectIfRecording()) return
         _settingFlashRoi.value = true
         _statusMessage.value = "Tap the LED position in the preview"
     }
 
     private suspend fun handleFlashRoiTap(tapX: Float, tapY: Float) {
         _settingFlashRoi.value = false
+        if (rejectIfRecording()) return
         calibrationStore.update { it.copy(flashRoiX = tapX.toInt(), flashRoiY = tapY.toInt()) }
         flashDetector.reset()
         _statusMessage.value = "Trigger LED region set — leave the LED off for a moment to learn the baseline"
     }
 
     fun updateFlashSettings(enabled: Boolean, threshold: Int) {
+        if (rejectIfRecording()) return
         viewModelScope.launch {
             calibrationStore.update { it.copy(flashAutoMark = enabled, flashThreshold = threshold) }
             flashDetector.threshold = threshold.toDouble()
@@ -802,12 +841,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSampleRate(rate: SampleRate) {
+        if (rejectIfRecording()) return
         viewModelScope.launch {
             calibrationStore.update { it.copy(sampleRate = rate) }
         }
     }
 
     fun updateBlobAreas(min: Double, max: Double) {
+        if (rejectIfRecording()) return
         if (!min.isFinite() || !max.isFinite() || min <= 0.0 || max <= 0.0) return
         val lo = minOf(min, max)
         val hi = maxOf(min, max)
@@ -828,6 +869,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         armJumpMaxPx: Float,
         refJumpMaxPx: Float,
     ) {
+        if (rejectIfRecording()) return
         viewModelScope.launch {
             calibrationStore.update {
                 it.copy(
@@ -849,6 +891,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateKalmanParams(processNoise: Double, measurementNoise: Double) {
+        if (rejectIfRecording()) return
         viewModelScope.launch {
             calibrationStore.update {
                 it.copy(

@@ -42,6 +42,8 @@ class TriggerRunAccumulator(
     private var totalOnMs: Long = 0L
     private var openOnStartMs: Long? = null
     private var openOnFrameIndex: Long? = null
+    private var lastLedLoggedTsMs: Long = 0L
+    private var lastLedLoggedFrameIndex: Long = 0L
     private var ledLogging = false
     private var captureTimestampFallbacks = 0
     private var suspiciousLongHolds = 0
@@ -72,7 +74,17 @@ class TriggerRunAccumulator(
         lastFrameIndex = frameIndex
         lastCaptureNs = captureNs
 
-        if (!ledLogging) return
+        if (!ledLogging) {
+            // If LED logging is turned off mid-run while a hold is open, close it at the last
+            // frame where LED logging was active so the hold cannot stay stuck open until Stop.
+            if (openOnStartMs != null) {
+                closeOpenHold(lastLedLoggedTsMs, lastLedLoggedFrameIndex)
+            }
+            return
+        }
+
+        lastLedLoggedTsMs = timestampMs
+        lastLedLoggedFrameIndex = frameIndex
 
         when (edge) {
             LedEdge.ON -> {
