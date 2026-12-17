@@ -13,6 +13,7 @@ import org.opencv.core.Rect
 import org.opencv.core.Scalar
 import org.opencv.imgproc.Imgproc
 import kotlin.math.atan2
+import kotlin.math.hypot
 
 /**
  * Dual-marker tracker: arm marker + fixed reference fiducial on chamber frame.
@@ -48,6 +49,8 @@ class MarkerTracker(
 
     private var armLostFrames = 0
     private var refLostFrames = 0
+    private var pendingArmReacquireX: Float? = null
+    private var pendingArmReacquireY: Float? = null
 
     private var frameIndex = 0L
 
@@ -78,6 +81,8 @@ class MarkerTracker(
         armCenterY = y
         armSeeded = true
         armLostFrames = 0
+        pendingArmReacquireX = null
+        pendingArmReacquireY = null
         armThreshold.reset()
         if (expectedArea != null) expectedArmArea = expectedArea
     }
@@ -105,6 +110,8 @@ class MarkerTracker(
         expectedRefArea = null
         armLostFrames = 0
         refLostFrames = 0
+        pendingArmReacquireX = null
+        pendingArmReacquireY = null
         armThreshold.reset()
         refThreshold.reset()
         lighting.reset()
@@ -129,35 +136,6 @@ class MarkerTracker(
         // A sudden whole-frame brightness step: hold the sample, keep the gates tight, and
         // re-learn each marker's threshold instead of counting misses toward LOST.
         val lightingEvent = lighting.update(frameMean)
-
-        val armDet = if (armSeeded) {
-            // Gates do not grow during a lighting event, even if the arm was already missing.
-            val gateMisses = if (lightingEvent) 0 else armLostFrames
-            detectInRoi(
-                gray = gray,
-                centerX = armCenterX,
-                centerY = armCenterY,
-                blobAreaMin = blobAreaMin,
-                blobAreaMax = blobAreaMax,
-                expectedArea = expectedArmArea,
-                allowedJumpPx = MarkerTrackLogic.allowedJumpPx(
-                    baseMaxJumpPx = config.armJumpMaxPx,
-                    missFrames = gateMisses,
-                    lostThreshold = config.lostFrameThreshold,
-                    roiWidenPerMiss = config.roiWidenPerMiss,
-                ),
-                roiHalf = MarkerTrackLogic.roiHalfSize(
-                    missFrames = gateMisses,
-                    expectedArea = expectedArmArea,
-                    jumpGatePx = config.armJumpMaxPx,
-                    config = config,
-                ),
-                threshold = armThreshold,
-                relearn = lightingEvent,
-            )
-        } else {
-            RoiDetectResult.idle()
-        }
 
         val refDet = if (refSeeded) {
             // The reference is fixed to the chamber: never open its gate or widen its ROI.
@@ -185,6 +163,59 @@ class MarkerTracker(
             )
         } else {
             RoiDetectResult.idle()
+        }
+
+        // Exclude the fixed reference footprint when searching for the arm so an occluded arm
+        // can never lock onto the reference fiducial.
+        val excludeRefX = if (refSeeded) (if (refDet.found) refDet.x else refCenterX) else null
+        val excludeRefY = if (refSeeded) (if (refDet.found) refDet.y else refCenterY) else null
+        val excludeRefArea = if (refSeeded) (if (refDet.found) refDet.area else expectedRefArea) else null
+
+        val rawArmDet = if (armSeeded) {
+            // Gates do not grow during a lighting event, even if the arm was already missing.
+            val gateMisses = if (lightingEvent) 0 else armLostFrames
+            detectInRoi(
+                gray = gray,
+                centerX = armCenterX,
+                centerY = armCenterY,
+                blobAreaMin = blobAreaMin,
+                blobAreaMax = blobAreaMax,
+                expectedArea = expectedArmArea,
+                allowedJumpPx = MarkerTrackLogic.allowedJumpPx(
+                    baseMaxJumpPx = config.armJumpMaxPx,
+                    missFrames = gateMisses,
+                    lostThreshold = config.lostFrameThreshold,
+                    roiWidenPerMiss = config.roiWidenPerMiss,
+                ),
+                roiHalf = MarkerTrackLogic.roiHalfSize(
+                    missFrames = gateMisses,
+                    expectedArea = expectedArmArea,
+                    jumpGatePx = config.armJumpMaxPx,
+                    config = config,
+                ),
+                threshold = armThreshold,
+                relearn = lightingEvent,
+                excludeX = excludeRefX,
+                excludeY = excludeRefY,
+                excludeArea = excludeRefArea,
+                updateThreshold = false,
+            )
+        } else {
+            RoiDetectResult.idle()
+        }
+
+        val armDet = acceptArmDetection(
+            raw = rawArmDet,
+            excludeRefX = excludeRefX,
+            excludeRefY = excludeRefY,
+            excludeRefArea = excludeRefArea,
+        )
+        if (armDet.found) {
+            val blobMean = armDet.blobMean
+            val backgroundMean = armDet.backgroundMean
+            if (blobMean != null && backgroundMean != null) {
+                armThreshold.update(blobMean, backgroundMean, fast = armDet.fastLearn)
+            }
         }
 
         if (armDet.found) {
@@ -370,6 +401,70 @@ class MarkerTracker(
     }
 
     /**
+     * Validate a raw arm detection against the reference exclusion zone and guard wide
+     * reacquisition jumps after misses by requiring two consecutive consistent frames.
+     */
+    private fun acceptArmDetection(
+        raw: RoiDetectResult,
+        excludeRefX: Float?,
+        excludeRefY: Float?,
+        excludeRefArea: Double?,
+    ): RoiDetectResult {
+        if (!raw.found) {
+            pendingArmReacquireX = null
+            pendingArmReacquireY = null
+            return raw
+        }
+        if (excludeRefX != null && excludeRefY != null &&
+            MarkerTrackLogic.overlapsMarker(
+                candX = raw.x,
+                candY = raw.y,
+                candArea = raw.area,
+                refX = excludeRefX,
+                refY = excludeRefY,
+                refArea = excludeRefArea,
+            )
+        ) {
+            pendingArmReacquireX = null
+            pendingArmReacquireY = null
+            return raw.copy(
+                found = false,
+                x = armCenterX,
+                y = armCenterY,
+                area = 0.0,
+                matchScore = null,
+            )
+        }
+        if (armLostFrames > 0) {
+            val jumpFromLast = hypot(
+                (raw.x - armCenterX).toDouble(),
+                (raw.y - armCenterY).toDouble(),
+            )
+            if (jumpFromLast > config.armJumpMaxPx.toDouble()) {
+                val px = pendingArmReacquireX
+                val py = pendingArmReacquireY
+                val confirmed = px != null && py != null &&
+                    hypot((raw.x - px).toDouble(), (raw.y - py).toDouble()) <=
+                    config.armJumpMaxPx.toDouble()
+                if (!confirmed) {
+                    pendingArmReacquireX = raw.x
+                    pendingArmReacquireY = raw.y
+                    return raw.copy(
+                        found = false,
+                        x = armCenterX,
+                        y = armCenterY,
+                        area = 0.0,
+                        matchScore = null,
+                    )
+                }
+            }
+        }
+        pendingArmReacquireX = null
+        pendingArmReacquireY = null
+        return raw
+    }
+
+    /**
      * Search one marker's ROI with its learned contrast threshold. Falls back to Otsu when
      * nothing is learned yet, during a lighting event ([relearn]), or when the learned
      * threshold misses; the latter two re-learn the threshold quickly from the hit.
@@ -385,12 +480,18 @@ class MarkerTracker(
         roiHalf: Int,
         threshold: ContrastThreshold,
         relearn: Boolean,
+        excludeX: Float? = null,
+        excludeY: Float? = null,
+        excludeArea: Double? = null,
+        updateThreshold: Boolean = true,
     ): RoiDetectResult {
         val roi = RoiMath.clampRoi(gray, centerX, centerY, roiHalf, roiHalf)
         if (roi.width <= 4 || roi.height <= 4) {
             return RoiDetectResult.idle()
         }
         val sub = Mat(gray, roi)
+        val localExcludeX = excludeX?.let { it - roi.x }
+        val localExcludeY = excludeY?.let { it - roi.y }
         val search = { fixed: Double? ->
             runBlobSearch(
                 roiGray = sub,
@@ -401,6 +502,9 @@ class MarkerTracker(
                 expectedArea = expectedArea,
                 allowedJumpPx = allowedJumpPx,
                 fixedThreshold = fixed,
+                excludeX = localExcludeX,
+                excludeY = localExcludeY,
+                excludeArea = excludeArea,
             )
         }
         val learned = if (relearn) null else threshold.threshold
@@ -416,13 +520,13 @@ class MarkerTracker(
         sub.release()
         val blobMean = local.blobMean
         val backgroundMean = local.backgroundMean
-        if (local.found && blobMean != null && backgroundMean != null) {
+        if (updateThreshold && local.found && blobMean != null && backgroundMean != null) {
             threshold.update(blobMean, backgroundMean, fast = fastLearn)
         }
         return if (local.found) {
-            local.copy(x = roi.x + local.x, y = roi.y + local.y)
+            local.copy(x = roi.x + local.x, y = roi.y + local.y, fastLearn = fastLearn)
         } else {
-            local.copy(x = centerX, y = centerY)
+            local.copy(x = centerX, y = centerY, fastLearn = false)
         }
     }
 
@@ -440,6 +544,8 @@ class MarkerTracker(
         val blobMean: Double? = null,
         /** Mean luma of the ring around the accepted blob (null on a miss). */
         val backgroundMean: Double? = null,
+        /** Whether accepting this detection should fast-learn the contrast threshold. */
+        val fastLearn: Boolean = false,
     ) {
         companion object {
             fun idle() = RoiDetectResult(
@@ -468,6 +574,9 @@ class MarkerTracker(
         expectedArea: Double?,
         allowedJumpPx: Float,
         fixedThreshold: Double? = null,
+        excludeX: Float? = null,
+        excludeY: Float? = null,
+        excludeArea: Double? = null,
     ): RoiDetectResult {
         Imgproc.GaussianBlur(
             roiGray,
@@ -546,6 +655,18 @@ class MarkerTracker(
                         item.geometry.bboxBottom,
                         roiGray.cols(),
                         roiGray.rows(),
+                    )
+                ) {
+                    return@mapNotNull null
+                }
+                if (excludeX != null && excludeY != null &&
+                    MarkerTrackLogic.overlapsMarker(
+                        candX = item.geometry.cx,
+                        candY = item.geometry.cy,
+                        candArea = item.geometry.area,
+                        refX = excludeX,
+                        refY = excludeY,
+                        refArea = excludeArea,
                     )
                 ) {
                     return@mapNotNull null

@@ -27,6 +27,10 @@ object MarkerTrackLogic {
     const val DEFAULT_ROI_WIDEN_PER_MISS = 20
     const val DEFAULT_MIN_CIRCULARITY = 0.35
     const val DEFAULT_MIN_CONTRAST = 12.0
+    /** Minimum centre-to-centre separation (px) to treat two blobs as distinct markers. */
+    const val DEFAULT_MIN_MARKER_SEPARATION_PX = 10.0
+    /** Extra margin (px) beyond the sum of blob radii when excluding the reference footprint. */
+    const val DEFAULT_MARKER_OVERLAP_MARGIN_PX = 4.0
 
     /** Shared Settings / ViewModel clamp ranges. */
     const val LOST_FRAME_MIN = 1
@@ -180,6 +184,44 @@ object MarkerTrackLogic {
         // LOST path uses Float.MAX_VALUE as "gate open".
         if (allowedJumpPx >= Float.MAX_VALUE / 2f) return true
         return jumpPx <= allowedJumpPx.toDouble()
+    }
+
+    /** Approximate radius (px) of a circular blob with [area], or 0 if unset/non-positive. */
+    fun blobRadiusPx(area: Double?): Double {
+        if (area == null || !area.isFinite() || area <= 0.0) return 0.0
+        return sqrt(area / PI)
+    }
+
+    /**
+     * Minimum centre-to-centre distance (px) required for a candidate blob to be considered
+     * physically distinct from another marker (such as the fixed reference fiducial).
+     */
+    fun markerExclusionRadiusPx(
+        refArea: Double?,
+        candidateArea: Double?,
+        minSeparationPx: Double = DEFAULT_MIN_MARKER_SEPARATION_PX,
+        marginPx: Double = DEFAULT_MARKER_OVERLAP_MARGIN_PX,
+    ): Double {
+        val sumRadii = blobRadiusPx(refArea) + blobRadiusPx(candidateArea)
+        return max(minSeparationPx, sumRadii + marginPx)
+    }
+
+    /**
+     * True when a candidate at ([candX], [candY]) overlaps a marker at ([refX], [refY])
+     * and must be rejected to prevent the arm tracker from locking onto the reference dot.
+     */
+    fun overlapsMarker(
+        candX: Float,
+        candY: Float,
+        candArea: Double?,
+        refX: Float,
+        refY: Float,
+        refArea: Double?,
+        minSeparationPx: Double = DEFAULT_MIN_MARKER_SEPARATION_PX,
+        marginPx: Double = DEFAULT_MARKER_OVERLAP_MARGIN_PX,
+    ): Boolean {
+        val dist = hypot((candX - refX).toDouble(), (candY - refY).toDouble())
+        return dist <= markerExclusionRadiusPx(refArea, candArea, minSeparationPx, marginPx)
     }
 
     fun scoreCandidate(
