@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.qi.torsionbalance.camera.CameraController
 import dev.qi.torsionbalance.camera.LockedCameraSettings
+import dev.qi.torsionbalance.camera.MeteringTarget
 import dev.qi.torsionbalance.camera.PreviewCoordinateMapper
 import dev.qi.torsionbalance.data.CalibrationStore
 import dev.qi.torsionbalance.data.CalibrationTransaction
@@ -113,6 +114,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     @Volatile
     private var cleared = false
+
+    @Volatile
+    private var lockingCamera = false
 
     @Volatile
     private var trackerRestoredFromStore = false
@@ -407,6 +411,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshExperiments()
             }
         }
+        if (cameraController.isLocked) {
+            viewModelScope.launch { cameraController.unlock() }
+        }
         tracker.reset()
         trackerRestoredFromStore = false
         signNudgeDetector = null
@@ -631,40 +638,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun lockCamera() {
+        if (lockingCamera) return
+        lockingCamera = true
         viewModelScope.launch {
-            _statusMessage.value = "Sampling exposure and focus on arm marker…"
-            val cal = _calibration.value
-            val (meterX, meterY) = armMeteringNorm(cal)
-            val focusSampled = cameraController.sampleAndLock(meterX, meterY)
-            val locked = cameraController.currentLockedSettings()
-            updateCalibrationField {
-                it.copy(
-                    cameraLocked = true,
-                    exposureTimeNs = locked?.exposureTimeNs ?: it.exposureTimeNs,
-                    isoSensitivity = locked?.sensitivity ?: it.isoSensitivity,
-                    frameDurationNs = locked?.frameDurationNs ?: it.frameDurationNs,
-                    focusDistance = locked?.focusDistance ?: it.focusDistance,
-                )
-            }
-            retuneBlobAreasAfterLock()
-            _calibrationStep.value = CalibrationStep.SET_ARM_LENGTH
-            _statusMessage.value = if (focusSampled) {
-                "Camera locked. Optional: set arm length in Settings, then continue"
-            } else {
-                "Camera locked (AE only — focus not fixed). Optional: set arm length, then continue"
+            try {
+                _statusMessage.value = "Sampling exposure and focus on arm marker…"
+                val cal = _calibration.value
+                val target = armMeteringTarget(cal)
+                val lockResult = cameraController.sampleAndLock(target)
+                if (!lockResult.verified) {
+                    updateCalibrationField {
+                        it.copy(
+                            cameraLocked = false,
+                            exposureTimeNs = 0L,
+                            isoSensitivity = 0,
+                            frameDurationNs = 0L,
+                            focusDistance = 0f,
+                        )
+                    }
+                    _statusMessage.value =
+                        "Camera lock failed — ${lockResult.reason ?: "exposure did not lock"}. Tap Lock Camera to retry"
+                    return@launch
+                }
+                val locked = lockResult.settings
+                updateCalibrationField {
+                    it.copy(
+                        cameraLocked = true,
+                        exposureTimeNs = locked?.exposureTimeNs ?: 0L,
+                        isoSensitivity = locked?.sensitivity ?: 0,
+                        frameDurationNs = locked?.frameDurationNs ?: 0L,
+                        focusDistance = locked?.focusDistance ?: 0f,
+                    )
+                }
+                retuneBlobAreasAfterLock()
+                _calibrationStep.value = CalibrationStep.SET_ARM_LENGTH
+                _statusMessage.value = if (lockResult.focusLocked) {
+                    "Camera locked. Optional: set arm length in Settings, then continue"
+                } else {
+                    "Camera locked (AE only — focus not fixed). Optional: set arm length, then continue"
+                }
+            } finally {
+                lockingCamera = false
             }
         }
     }
 
-    /** Normalized (0..1) AE/AF metering point on the arm marker in analysis-frame space. */
-    private fun armMeteringNorm(cal: CalibrationState): Pair<Float, Float> {
-        val w = lastFrameWidth
-        val h = lastFrameHeight
-        if (w <= 0 || h <= 0 || cal.armSeedX <= 0f || cal.armSeedY <= 0f) {
-            return 0.5f to 0.5f
+    /** Analysis-frame AE/AF metering target on the arm marker (falls back to frame centre). */
+    private fun armMeteringTarget(cal: CalibrationState): MeteringTarget {
+        val tr = _tracking.value
+        val w = tr?.imageWidth?.takeIf { it > 0 } ?: lastFrameWidth
+        val h = tr?.imageHeight?.takeIf { it > 0 } ?: lastFrameHeight
+        val armX = if (tr != null && tr.arm.found) tr.arm.x else cal.armSeedX
+        val armY = if (tr != null && tr.arm.found) tr.arm.y else cal.armSeedY
+        if (w <= 0 || h <= 0 || armX <= 0f || armY <= 0f) {
+            return MeteringTarget.CENTER
         }
-        return (cal.armSeedX / w).coerceIn(0.05f, 0.95f) to
-            (cal.armSeedY / h).coerceIn(0.05f, 0.95f)
+        return MeteringTarget(
+            imageX = armX,
+            imageY = armY,
+            imageWidth = w,
+            imageHeight = h,
+        )
     }
 
     private suspend fun retuneBlobAreasAfterLock() {
@@ -1046,7 +1080,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             calibrationTransaction.cancel()
             calibrationStore.reset()
             cameraController.unlock()
-            tracker.reset()
+            if (cameraController.isLocked) {
+            viewModelScope.launch { cameraController.unlock() }
+        }
+        tracker.reset()
             trackerRestoredFromStore = false
             signNudgeDetector = null
             _signSource.value = SignSource.NONE
@@ -1068,7 +1105,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (!cal.cameraLocked || cameraController.isLocked) return@launch
             if (cal.exposureTimeNs > 0L && cal.isoSensitivity > 0) {
                 // Prefer persisted manual AE/focus — do not re-meter (avoids centre AE drift).
-                val ok = cameraController.restorePersistedLock(
+                val restored = cameraController.restorePersistedLock(
                     LockedCameraSettings(
                         exposureTimeNs = cal.exposureTimeNs,
                         sensitivity = cal.isoSensitivity,
@@ -1076,15 +1113,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         focusDistance = cal.focusDistance,
                     ),
                 )
-                if (ok) {
+                if (restored.verified) {
                     _statusMessage.value = "Camera lock restored from calibration"
                     return@launch
                 }
+                _statusMessage.value =
+                    "Camera lock could not be restored (${restored.reason ?: "unconfirmed"}) — re-lock in Calibrate"
+                return@launch
             }
             // Legacy calibrations without persisted AE: meter once on the arm, then persist.
-            val (meterX, meterY) = armMeteringNorm(cal)
-            cameraController.sampleAndLock(meterX, meterY)
-            cameraController.currentLockedSettings()?.let { locked ->
+            val target = armMeteringTarget(cal)
+            val lockedResult = cameraController.sampleAndLock(target)
+            if (!lockedResult.verified) {
+                _statusMessage.value =
+                    "Camera lock could not be restored (${lockedResult.reason ?: "unconfirmed"}) — re-lock in Calibrate"
+                return@launch
+            }
+            lockedResult.settings?.let { locked ->
                 calibrationStore.update {
                     it.copy(
                         exposureTimeNs = locked.exposureTimeNs,
@@ -1094,6 +1139,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
+            _statusMessage.value = "Camera lock restored from calibration"
         }
     }
 

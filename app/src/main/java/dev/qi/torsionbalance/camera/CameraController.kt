@@ -17,6 +17,7 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.MeteringPoint
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -25,13 +26,15 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import com.google.common.util.concurrent.ListenableFuture
 import dev.qi.torsionbalance.CaptureFrameMetadata
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
@@ -58,6 +61,8 @@ class CameraController(
         get() = analysisLifecycle.executor
     private val mainExecutor = ContextCompat.getMainExecutor(context)
 
+    private val lockCoordinator = CameraLockCoordinator()
+
     var isLocked: Boolean = false
         private set
 
@@ -71,6 +76,8 @@ class CameraController(
     private var lockedFrameDurationNs: Long = 0L
     /** True only after a session has had time to converge AWB (or after sampleAndLock). */
     private var awbLockAllowed: Boolean = false
+    /** True when the current bound UseCases have Camera2Interop lock options baked in at bind time. */
+    private var boundWithLockOptions: Boolean = false
 
     @Volatile
     private var latestExposureTimeNs: Long = 0L
@@ -80,6 +87,11 @@ class CameraController(
 
     @Volatile
     private var latestFrameDurationNs: Long = 0L
+
+    private val captureResultSeq = AtomicLong(0L)
+
+    @Volatile
+    private var latestCaptureResultForVerify: CaptureFrameMetadata? = null
 
     private val sessionMutex = Mutex()
 
@@ -105,20 +117,23 @@ class CameraController(
             request: CaptureRequest,
             result: TotalCaptureResult,
         ) {
+            val seq = captureResultSeq.incrementAndGet()
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { if (it > 0L) latestExposureTimeNs = it }
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { if (it > 0) latestSensitivity = it }
             result.get(CaptureResult.SENSOR_FRAME_DURATION)?.let { if (it > 0L) latestFrameDurationNs = it }
-            result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { sensorTs ->
-                captureMetadata.put(
-                    CaptureFrameMetadata(
-                        sensorTimestampNs = sensorTs,
-                        exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
-                        iso = result.get(CaptureResult.SENSOR_SENSITIVITY),
-                        aeMode = result.get(CaptureResult.CONTROL_AE_MODE),
-                        aeLock = result.get(CaptureResult.CONTROL_AE_LOCK),
-                        awbLock = result.get(CaptureResult.CONTROL_AWB_LOCK),
-                    ),
-                )
+            val sensorTs = result.get(CaptureResult.SENSOR_TIMESTAMP)
+            val meta = CaptureFrameMetadata(
+                sensorTimestampNs = sensorTs ?: seq,
+                exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                iso = result.get(CaptureResult.SENSOR_SENSITIVITY),
+                aeMode = result.get(CaptureResult.CONTROL_AE_MODE),
+                aeLock = result.get(CaptureResult.CONTROL_AE_LOCK),
+                awbLock = result.get(CaptureResult.CONTROL_AWB_LOCK),
+                afMode = result.get(CaptureResult.CONTROL_AF_MODE),
+            )
+            latestCaptureResultForVerify = meta
+            if (sensorTs != null) {
+                captureMetadata.put(meta)
             }
             if (!samplingFocus) return
             val dist = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
@@ -141,7 +156,7 @@ class CameraController(
         .build()
 
     fun currentLockedSettings(): LockedCameraSettings? {
-        if (!hasManualExposure()) return null
+        if (!isLocked || !hasManualExposure()) return null
         return LockedCameraSettings(
             exposureTimeNs = lockedExposureTimeNs,
             sensitivity = lockedSensitivity,
@@ -165,7 +180,13 @@ class CameraController(
             cameraProvider = provider
             // Fresh session: apply AE/AF without AWB lock so boot gains can converge.
             awbLockAllowed = false
-            bindUseCases(provider, lifecycleOwner, previewView, onFrame)
+            bindUseCases(
+                provider = provider,
+                lifecycleOwner = lifecycleOwner,
+                previewView = previewView,
+                onFrame = onFrame,
+                applyBindLock = isLocked,
+            )
             if (!isLocked) return@withLock
             // AE lock in the first request of a new session freezes the sensor's
             // default (near-black) exposure. Reapply the exposure captured when
@@ -174,130 +195,295 @@ class CameraController(
                 delay(AE_WARMUP_MS)
                 camera?.let { rememberConvergedExposure(it) }
                 if (hasManualExposure()) {
-                    bindUseCases(provider, lifecycleOwner, previewView, onFrame)
+                    bindUseCases(
+                        provider = provider,
+                        lifecycleOwner = lifecycleOwner,
+                        previewView = previewView,
+                        onFrame = onFrame,
+                        applyBindLock = true,
+                    )
                 }
             } else {
                 // Manual AE restored; let AWB settle before freezing it.
                 delay(AE_WARMUP_MS)
             }
             awbLockAllowed = true
-            camera?.let { applyLock(Camera2CameraControl.from(it.cameraControl)) }
+            val cam = camera ?: return@withLock
+            val applied = applyLockOptionsInternal(
+                camera2Control = Camera2CameraControl.from(cam.cameraControl),
+                settings = if (hasManualExposure()) {
+                    LockedCameraSettings(
+                        exposureTimeNs = lockedExposureTimeNs,
+                        sensitivity = lockedSensitivity,
+                        frameDurationNs = lockedFrameDurationNs,
+                        focusDistance = if (focusSampled) lockedFocusDistance else 0f,
+                    )
+                } else {
+                    null
+                },
+                focusDistance = if (focusSampled) lockedFocusDistance else 0f,
+                includeAwbLock = true,
+                includeAeLockFallback = true,
+            )
+            if (!applied) {
+                rollbackUnlockedInternal()
+            }
         }
     }
 
     /**
-     * Wait for auto-exposure/focus to settle on the arm-marker region, sample focus,
-     * then lock AE (manual), AF (if sampled), and AWB.
-     *
-     * [meterNormX]/[meterNormY] are 0..1 fractions of the analysis/preview frame
-     * (arm marker). Defaults to frame centre only when the arm seed is unknown.
+     * Unlock any prior lock, meter on the arm-marker region with auto-cancel disabled until
+     * sampling completes, lock AE (manual or AE-lock fallback), AF (if sampled), and AWB,
+     * and verify from subsequent capture results that the lock actually took effect.
      */
     suspend fun sampleAndLock(
-        meterNormX: Float = 0.5f,
-        meterNormY: Float = 0.5f,
-    ): Boolean {
-        sessionMutex.withLock {
-            val cam = camera ?: return false
-            val camera2Control = Camera2CameraControl.from(cam.cameraControl)
-
-            triggerMeteringAt(cam, meterNormX, meterNormY)
-            delay(AE_WARMUP_MS)
-
-            synchronized(focusSamples) { focusSamples.clear() }
-            samplingFocus = true
-            withTimeoutOrNull(FOCUS_SAMPLE_TIMEOUT_MS) {
-                while (true) {
-                    val count = synchronized(focusSamples) { focusSamples.size }
-                    if (count >= FOCUS_SAMPLE_COUNT) break
-                    delay(50)
-                }
-            }
-            samplingFocus = false
-
-            val sampled = synchronized(focusSamples) { focusSamples.isNotEmpty() }
-            focusSampled = sampled
-            if (sampled) {
-                lockedFocusDistance = lastSampledFocusDistance
-            }
-
-            rememberConvergedExposure(cam)
-            isLocked = true
-            // Metering warmup already ran — safe to freeze AWB on this session.
-            awbLockAllowed = true
-            applyLock(camera2Control)
-            return sampled
-        }
+        target: MeteringTarget = MeteringTarget.CENTER,
+    ): CameraLockResult = sessionMutex.withLock {
+        lockCoordinator.sampleAndLock(lockSession, target)
     }
+
+    /** Convenience overload accepting normalized 0..1 coordinates. */
+    suspend fun sampleAndLock(
+        meterNormX: Float,
+        meterNormY: Float,
+    ): CameraLockResult = sampleAndLock(MeteringTarget.fromNormalized(meterNormX, meterNormY))
 
     /**
-     * Restore a previously persisted manual AE + focus lock without re-metering.
-     * Avoids the restart path that used to resample AE at frame centre.
-     * AWB is locked only after a short warmup so boot white-balance can converge.
+     * Restore a previously persisted manual AE + focus lock without re-metering,
+     * and verify from subsequent capture results that the lock actually took effect.
      */
-    suspend fun restorePersistedLock(settings: LockedCameraSettings): Boolean {
+    suspend fun restorePersistedLock(settings: LockedCameraSettings): CameraLockResult =
         sessionMutex.withLock {
-            if (settings.exposureTimeNs <= 0L || settings.sensitivity <= 0) return false
-            lockedExposureTimeNs = settings.exposureTimeNs
-            lockedSensitivity = settings.sensitivity
-            lockedFrameDurationNs = settings.frameDurationNs.coerceAtLeast(settings.exposureTimeNs)
-            if (settings.focusDistance > 0f) {
-                lockedFocusDistance = settings.focusDistance
-                focusSampled = true
-            } else {
-                focusSampled = false
-                lockedFocusDistance = 0f
-            }
-            isLocked = true
-            awbLockAllowed = false
-            val owner = boundLifecycleOwner
-            val view = boundPreviewView
-            val cb = frameCallback
-            val provider = cameraProvider
-            if (owner != null && view != null && cb != null && provider != null) {
-                bindUseCases(provider, owner, view, cb)
-            }
-            camera?.let { applyLock(Camera2CameraControl.from(it.cameraControl)) }
-            delay(AE_WARMUP_MS)
-            awbLockAllowed = true
-            camera?.let { applyLock(Camera2CameraControl.from(it.cameraControl)) }
-            return true
+            lockCoordinator.restorePersistedLock(lockSession, settings)
         }
-    }
 
     suspend fun unlock() {
         sessionMutex.withLock {
-            isLocked = false
-            focusSampled = false
-            awbLockAllowed = false
-            lockedFocusDistance = 0f
-            lockedExposureTimeNs = 0L
-            lockedSensitivity = 0
-            lockedFrameDurationNs = 0L
-            samplingFocus = false
-            synchronized(focusSamples) { focusSamples.clear() }
-            val owner = boundLifecycleOwner ?: return
-            val view = boundPreviewView ?: return
-            val cb = frameCallback ?: return
-            val provider = cameraProvider ?: return
-            bindUseCases(provider, owner, view, cb)
+            rollbackUnlockedInternal()
         }
     }
 
-    private fun triggerMeteringAt(cam: Camera, normX: Float, normY: Float) {
-        val x = normX.coerceIn(0.05f, 0.95f)
-        val y = normY.coerceIn(0.05f, 0.95f)
-        val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
-        val point = factory.createPoint(x, y)
+    private val lockSession = object : CameraLockSession {
+        override val hasCamera: Boolean
+            get() = camera != null
+
+        override val isCurrentlyLocked: Boolean
+            get() = isLocked || boundWithLockOptions
+
+        override val hasManualExposureState: Boolean
+            get() = hasManualExposure()
+
+        override val supportsManualSensor: Boolean
+            get() = camera?.let { supportsManualSensor(it) } == true
+
+        override fun captureSequence(): Long = captureResultSeq.get()
+
+        override fun latestCaptureMetadata(): CaptureFrameMetadata? = latestCaptureResultForVerify
+
+        override fun latestConvergedExposure(): Triple<Long, Int, Long>? {
+            val expNs = latestExposureTimeNs
+            val iso = latestSensitivity
+            if (expNs <= 0L || iso <= 0) return null
+            val frameNs = latestFrameDurationNs.let { if (it >= expNs) it else expNs }
+            return Triple(expNs, iso, frameNs)
+        }
+
+        override fun clearSampledExposure() {
+            latestExposureTimeNs = 0L
+            latestSensitivity = 0
+            latestFrameDurationNs = 0L
+        }
+
+        override fun startFocusSampling() {
+            synchronized(focusSamples) {
+                focusSamples.clear()
+                lastSampledFocusDistance = 0f
+            }
+            samplingFocus = true
+        }
+
+        override fun focusSampleCount(): Int = synchronized(focusSamples) { focusSamples.size }
+
+        override fun stopFocusSampling(): Float? {
+            samplingFocus = false
+            return synchronized(focusSamples) {
+                if (focusSamples.isNotEmpty()) lastSampledFocusDistance else null
+            }
+        }
+
+        override suspend fun unlockForRemetering() {
+            rollbackUnlockedInternal()
+        }
+
+        override suspend fun startMeteringWithoutAutoCancel(target: MeteringTarget): Boolean {
+            val cam = camera ?: return false
+            return triggerMeteringAt(cam, target)
+        }
+
+        override suspend fun applyLockOptions(
+            settings: LockedCameraSettings?,
+            focusDistance: Float,
+            includeAwbLock: Boolean,
+            includeAeLockFallback: Boolean,
+        ): Boolean {
+            val cam = camera ?: return false
+            return applyLockOptionsInternal(
+                camera2Control = Camera2CameraControl.from(cam.cameraControl),
+                settings = settings,
+                focusDistance = focusDistance,
+                includeAwbLock = includeAwbLock,
+                includeAeLockFallback = includeAeLockFallback,
+            )
+        }
+
+        override suspend fun rebindWithPendingLock(
+            settings: LockedCameraSettings,
+            includeAwbLock: Boolean,
+        ): Boolean {
+            val owner = boundLifecycleOwner ?: return false
+            val view = boundPreviewView ?: return false
+            val cb = frameCallback ?: return false
+            val provider = cameraProvider ?: return false
+            lockedExposureTimeNs = settings.exposureTimeNs
+            lockedSensitivity = settings.sensitivity
+            lockedFrameDurationNs = settings.frameDurationNs.coerceAtLeast(settings.exposureTimeNs)
+            if (settings.focusDistance > 0f && settings.focusDistance.isFinite()) {
+                lockedFocusDistance = settings.focusDistance
+                focusSampled = true
+            } else {
+                lockedFocusDistance = 0f
+                focusSampled = false
+            }
+            awbLockAllowed = includeAwbLock
+            // Keep isLocked = false until capture-result verification succeeds;
+            // applyBindLock = true bakes the pending manual AE/AF into the fresh session.
+            bindUseCases(
+                provider = provider,
+                lifecycleOwner = owner,
+                previewView = view,
+                onFrame = cb,
+                applyBindLock = true,
+            )
+            return camera != null
+        }
+
+        override suspend fun rollbackUnlocked() {
+            rollbackUnlockedInternal()
+        }
+
+        override fun markLockVerified(
+            settings: LockedCameraSettings?,
+            focusDistance: Float,
+            awbLockAllowed: Boolean,
+        ) {
+            if (settings != null && settings.exposureTimeNs > 0L && settings.sensitivity > 0) {
+                lockedExposureTimeNs = settings.exposureTimeNs
+                lockedSensitivity = settings.sensitivity
+                lockedFrameDurationNs = settings.frameDurationNs.coerceAtLeast(settings.exposureTimeNs)
+            } else {
+                lockedExposureTimeNs = 0L
+                lockedSensitivity = 0
+                lockedFrameDurationNs = 0L
+            }
+            if (focusDistance.isFinite() && focusDistance > 0f) {
+                lockedFocusDistance = focusDistance
+                focusSampled = true
+            } else {
+                lockedFocusDistance = 0f
+                focusSampled = false
+            }
+            this@CameraController.awbLockAllowed = awbLockAllowed
+            isLocked = true
+        }
+    }
+
+    private suspend fun rollbackUnlockedInternal() {
+        val needsRebind = boundWithLockOptions
+        isLocked = false
+        focusSampled = false
+        awbLockAllowed = false
+        lockedFocusDistance = 0f
+        lastSampledFocusDistance = 0f
+        lockedExposureTimeNs = 0L
+        lockedSensitivity = 0
+        lockedFrameDurationNs = 0L
+        latestExposureTimeNs = 0L
+        latestSensitivity = 0
+        latestFrameDurationNs = 0L
+        samplingFocus = false
+        synchronized(focusSamples) { focusSamples.clear() }
+
+        camera?.let { cam ->
+            awaitFuture(
+                Camera2CameraControl.from(cam.cameraControl).clearCaptureRequestOptions(),
+                CAMERA2_CONTROL_TIMEOUT_MS,
+            )
+            awaitFuture(
+                cam.cameraControl.cancelFocusAndMetering(),
+                CAMERA2_CONTROL_TIMEOUT_MS,
+            )
+        }
+
+        val owner = boundLifecycleOwner
+        val view = boundPreviewView
+        val cb = frameCallback
+        val provider = cameraProvider
+        if (needsRebind && owner != null && view != null && cb != null && provider != null) {
+            bindUseCases(
+                provider = provider,
+                lifecycleOwner = owner,
+                previewView = view,
+                onFrame = cb,
+                applyBindLock = false,
+            )
+        }
+    }
+
+    private suspend fun triggerMeteringAt(cam: Camera, target: MeteringTarget): Boolean {
+        val point = createMeteringPoint(target)
         val action = FocusMeteringAction.Builder(
             point,
             FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
         )
-            .setAutoCancelDuration(AE_WARMUP_MS, TimeUnit.MILLISECONDS)
+            .disableAutoCancel()
             .build()
-        cam.cameraControl.startFocusAndMetering(action)
+        val future = cam.cameraControl.startFocusAndMetering(action)
+        val result = awaitFuture(future, METERING_CONVERGE_TIMEOUT_MS)
+        return result?.isSuccess == true
     }
 
-    private fun applyLock(camera2Control: Camera2CameraControl) {
+    private fun createMeteringPoint(target: MeteringTarget): MeteringPoint {
+        val view = boundPreviewView
+        if (view != null && view.width > 0 && view.height > 0) {
+            val viewCoords = CameraLockCoordinator.mapMeteringToView(
+                target = target,
+                viewWidth = view.width.toFloat(),
+                viewHeight = view.height.toFloat(),
+            )
+            if (viewCoords != null) {
+                return view.meteringPointFactory.createPoint(viewCoords.first, viewCoords.second)
+            }
+        }
+        val normX = if (target.imageWidth > 0) {
+            (target.imageX / target.imageWidth).coerceIn(0.05f, 0.95f)
+        } else {
+            0.5f
+        }
+        val normY = if (target.imageHeight > 0) {
+            (target.imageY / target.imageHeight).coerceIn(0.05f, 0.95f)
+        } else {
+            0.5f
+        }
+        return SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(normX, normY)
+    }
+
+    private suspend fun applyLockOptionsInternal(
+        camera2Control: Camera2CameraControl,
+        settings: LockedCameraSettings?,
+        focusDistance: Float,
+        includeAwbLock: Boolean,
+        includeAeLockFallback: Boolean,
+    ): Boolean {
         val builder = CaptureRequestOptions.Builder()
         writeLockOptions(
             setOption = object : RequestOptionSetter {
@@ -305,10 +491,16 @@ class CameraController(
                     builder.setCaptureRequestOption(key, value)
                 }
             },
-            includeAeLockFallback = true,
-            includeAwbLock = awbLockAllowed,
+            settings = settings,
+            focusDistance = focusDistance,
+            includeAeLockFallback = includeAeLockFallback,
+            includeAwbLock = includeAwbLock,
         )
-        camera2Control.captureRequestOptions = builder.build()
+        val result = awaitFuture(
+            camera2Control.setCaptureRequestOptions(builder.build()),
+            CAMERA2_CONTROL_TIMEOUT_MS,
+        )
+        return result?.isSuccess == true
     }
 
     private fun bindUseCases(
@@ -316,12 +508,30 @@ class CameraController(
         lifecycleOwner: LifecycleOwner,
         previewView: PreviewView,
         onFrame: (ImageProxy) -> Unit,
+        applyBindLock: Boolean,
     ) {
         provider.unbindAll()
+        boundWithLockOptions = applyBindLock
+
+        val pendingSettings = if (applyBindLock && hasManualExposure()) {
+            LockedCameraSettings(
+                exposureTimeNs = lockedExposureTimeNs,
+                sensitivity = lockedSensitivity,
+                frameDurationNs = lockedFrameDurationNs,
+                focusDistance = if (focusSampled) lockedFocusDistance else 0f,
+            )
+        } else {
+            null
+        }
+        val pendingFocus = if (applyBindLock && focusSampled) lockedFocusDistance else 0f
 
         val preview = Preview.Builder()
             .setResolutionSelector(resolutionSelector)
-            .also { applyCamera2LockAtBind(it) }
+            .also {
+                if (applyBindLock) {
+                    applyCamera2LockAtBind(it, pendingSettings, pendingFocus)
+                }
+            }
             .build()
             .also { it.setSurfaceProvider(previewView.surfaceProvider) }
 
@@ -333,7 +543,11 @@ class CameraController(
         Camera2Interop.Extender(analysisBuilder)
             .setSessionCaptureCallback(focusCaptureCallback)
         val analysis = analysisBuilder
-            .also { applyCamera2LockAtBind(it) }
+            .also {
+                if (applyBindLock) {
+                    applyCamera2LockAtBind(it, pendingSettings, pendingFocus)
+                }
+            }
             .build()
             .also { ia ->
                 ia.setAnalyzer(analysisExecutor) { image ->
@@ -349,8 +563,11 @@ class CameraController(
         )
     }
 
-    private fun applyCamera2LockAtBind(builder: Preview.Builder) {
-        if (!isLocked) return
+    private fun applyCamera2LockAtBind(
+        builder: Preview.Builder,
+        settings: LockedCameraSettings?,
+        focusDistance: Float,
+    ) {
         val ext = Camera2Interop.Extender(builder)
         writeLockOptions(
             setOption = object : RequestOptionSetter {
@@ -358,13 +575,18 @@ class CameraController(
                     ext.setCaptureRequestOption(key, value)
                 }
             },
+            settings = settings,
+            focusDistance = focusDistance,
             includeAeLockFallback = false,
             includeAwbLock = awbLockAllowed,
         )
     }
 
-    private fun applyCamera2LockAtBind(builder: ImageAnalysis.Builder) {
-        if (!isLocked) return
+    private fun applyCamera2LockAtBind(
+        builder: ImageAnalysis.Builder,
+        settings: LockedCameraSettings?,
+        focusDistance: Float,
+    ) {
         val ext = Camera2Interop.Extender(builder)
         writeLockOptions(
             setOption = object : RequestOptionSetter {
@@ -372,6 +594,8 @@ class CameraController(
                     ext.setCaptureRequestOption(key, value)
                 }
             },
+            settings = settings,
+            focusDistance = focusDistance,
             includeAeLockFallback = false,
             includeAwbLock = awbLockAllowed,
         )
@@ -389,6 +613,8 @@ class CameraController(
      */
     private fun writeLockOptions(
         setOption: RequestOptionSetter,
+        settings: LockedCameraSettings?,
+        focusDistance: Float,
         includeAeLockFallback: Boolean,
         includeAwbLock: Boolean,
     ) {
@@ -403,21 +629,21 @@ class CameraController(
         if (includeAwbLock) {
             setOption.set(CaptureRequest.CONTROL_AWB_LOCK, true)
         }
-        if (hasManualExposure()) {
+        if (settings != null && settings.exposureTimeNs > 0L && settings.sensitivity > 0) {
             setOption.set(CaptureRequest.CONTROL_AE_LOCK, false)
             setOption.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-            setOption.set(CaptureRequest.SENSOR_EXPOSURE_TIME, lockedExposureTimeNs)
-            setOption.set(CaptureRequest.SENSOR_SENSITIVITY, lockedSensitivity)
+            setOption.set(CaptureRequest.SENSOR_EXPOSURE_TIME, settings.exposureTimeNs)
+            setOption.set(CaptureRequest.SENSOR_SENSITIVITY, settings.sensitivity)
             setOption.set(
                 CaptureRequest.SENSOR_FRAME_DURATION,
-                lockedFrameDurationNs.coerceAtLeast(lockedExposureTimeNs),
+                settings.frameDurationNs.coerceAtLeast(settings.exposureTimeNs),
             )
         } else if (includeAeLockFallback) {
             setOption.set(CaptureRequest.CONTROL_AE_LOCK, true)
         }
-        if (focusSampled && lockedFocusDistance > 0f) {
+        if (focusDistance.isFinite() && focusDistance > 0f) {
             setOption.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-            setOption.set(CaptureRequest.LENS_FOCUS_DISTANCE, lockedFocusDistance)
+            setOption.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
         }
     }
 
@@ -455,6 +681,7 @@ class CameraController(
             boundLifecycleOwner = null
             boundPreviewView = null
             camera = null
+            boundWithLockOptions = false
             cameraProvider?.unbindAll()
         }
     }
@@ -469,9 +696,29 @@ class CameraController(
                 boundLifecycleOwner = null
                 boundPreviewView = null
                 camera = null
+                boundWithLockOptions = false
                 cameraProvider?.unbindAll()
             },
         )
+    }
+
+    private suspend fun <T> awaitFuture(
+        future: ListenableFuture<T>,
+        timeoutMs: Long,
+    ): Result<T>? = withTimeoutOrNull(timeoutMs) {
+        suspendCancellableCoroutine { cont ->
+            future.addListener(
+                {
+                    if (!cont.isActive) return@addListener
+                    try {
+                        cont.resume(Result.success(future.get()))
+                    } catch (e: Exception) {
+                        cont.resume(Result.failure(e))
+                    }
+                },
+                mainExecutor,
+            )
+        }
     }
 
     private suspend fun obtainProvider(): ProcessCameraProvider = suspendCoroutine { cont ->
@@ -489,8 +736,8 @@ class CameraController(
     }
 
     private companion object {
-        const val AE_WARMUP_MS = 800L
-        const val FOCUS_SAMPLE_TIMEOUT_MS = 1500L
-        const val FOCUS_SAMPLE_COUNT = 3
+        const val AE_WARMUP_MS = CameraLockCoordinator.DEFAULT_AE_WARMUP_MS
+        const val METERING_CONVERGE_TIMEOUT_MS = 1200L
+        const val CAMERA2_CONTROL_TIMEOUT_MS = 1000L
     }
 }

@@ -123,6 +123,8 @@ data class CaptureFrameMetadata(
     val aeMode: Int? = null,
     val aeLock: Boolean? = null,
     val awbLock: Boolean? = null,
+    /** Raw `CONTROL_AF_MODE`; 0 (OFF) means manual focus distance is active. */
+    val afMode: Int? = null,
 )
 
 data class TrackingResult(
