@@ -10,6 +10,7 @@ import dev.qi.torsionbalance.camera.CameraController
 import dev.qi.torsionbalance.camera.LockedCameraSettings
 import dev.qi.torsionbalance.camera.PreviewCoordinateMapper
 import dev.qi.torsionbalance.data.CalibrationStore
+import dev.qi.torsionbalance.data.CalibrationTransaction
 import dev.qi.torsionbalance.data.CalibrationValidation
 import dev.qi.torsionbalance.data.ExperimentCsvFormat
 import dev.qi.torsionbalance.data.ExperimentFileInfo
@@ -112,6 +113,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var trackerRestoredFromStore = false
 
+    private val calibrationTransaction = CalibrationTransaction()
+
     @Volatile
     private var activeRecordingConfig: RecordingSessionConfig? = null
 
@@ -121,10 +124,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             calibrationStore.calibrationFlow.collect { state ->
-                _calibration.value = state
-                hydrateSignSource(state)
+                val effective = calibrationTransaction.onPersistedChanged(state)
+                _calibration.value = effective
+                hydrateSignSource(effective)
                 if (activeRecordingConfig == null) {
-                    applyLiveCalibrationToDetectors(state)
+                    applyLiveCalibrationToDetectors(effective)
                 }
             }
         }
@@ -225,7 +229,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        maybeRestoreTrackerFromStore(cal, gray)
+        maybeRestoreTrackerFromStore(cal, mode, gray)
 
         val captureTs = if (recorder.isRecording) {
             recorder.timestampMsForCapture(captureNs)
@@ -342,18 +346,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 signNudgeDetector = null
                 viewModelScope.launch {
                     _signSource.value = SignSource.NUDGED
-                    calibrationStore.update {
-                        it.copy(
-                            signMultiplier = sign,
-                            signConfigured = true,
-                            calibrationComplete = true,
-                        )
-                    }
-                    _calibrationStep.value = CalibrationStep.DONE
-                    _appMode.value = AppMode.LIVE
-                    val label = ExperimentCsvFormat.formatSignLabel(sign)
-                    _statusMessage.value =
-                        "Direction set ($label) — ready to measure without nudging"
+                    commitActiveCalibration(
+                        finalTransform = {
+                            it.copy(
+                                signMultiplier = sign,
+                                signConfigured = true,
+                            )
+                        },
+                        successMessage = { saved ->
+                            val label = ExperimentCsvFormat.formatSignLabel(saved.signMultiplier)
+                            "Direction set ($label) — ready to measure without nudging"
+                        },
+                    )
                 }
             }
             else -> Unit
@@ -376,12 +380,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startCalibration() {
         tracker.reset()
         trackerRestoredFromStore = false
+        signNudgeDetector = null
+        _calibration.value = calibrationTransaction.begin()
         _appMode.value = AppMode.CALIBRATE
         _calibrationStep.value = CalibrationStep.TAP_ARM
         _tracking.value = null
         clearScaleOverlay()
         resetMaxDeflection()
         _statusMessage.value = "Tap the arm marker on the preview"
+    }
+
+    private suspend fun updateCalibrationField(transform: (CalibrationState) -> CalibrationState) {
+        if (calibrationTransaction.isActive) {
+            calibrationTransaction.updateDraft(transform)?.let { _calibration.value = it }
+        } else {
+            calibrationStore.update(transform)
+        }
+    }
+
+    private suspend fun commitActiveCalibration(
+        finalTransform: (CalibrationState) -> CalibrationState = { it },
+        successMessage: (CalibrationState) -> String,
+    ) {
+        if (!calibrationTransaction.isActive) {
+            var updated = _calibration.value
+            calibrationStore.update { current ->
+                finalTransform(current).also { updated = it }
+            }
+            _calibrationStep.value = CalibrationStep.DONE
+            _appMode.value = AppMode.LIVE
+            _statusMessage.value = successMessage(updated)
+            return
+        }
+        when (val prepared = calibrationTransaction.prepareCommit(finalTransform)) {
+            is CalibrationTransaction.CommitResult.Invalid -> {
+                _statusMessage.value = prepared.reason
+            }
+            is CalibrationTransaction.CommitResult.Ready -> {
+                var saved = prepared.state
+                calibrationStore.update { latestPersisted ->
+                    CalibrationTransaction.applyCalibrationTo(latestPersisted, prepared.state)
+                        .also { saved = it }
+                }
+                _calibration.value = calibrationTransaction.markCommitted(saved)
+                _calibrationStep.value = CalibrationStep.DONE
+                _appMode.value = AppMode.LIVE
+                _statusMessage.value = successMessage(saved)
+            }
+        }
     }
 
     fun onPreviewTap(
@@ -452,7 +498,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun handleTapArm(tapX: Float, tapY: Float) {
         val gray = borrowGrayClone() ?: run {
             tracker.seedArm(tapX, tapY)
-            calibrationStore.update { it.copy(armSeedX = tapX, armSeedY = tapY) }
+            updateCalibrationField { it.copy(armSeedX = tapX, armSeedY = tapY) }
             _calibrationStep.value = CalibrationStep.TAP_REFERENCE
             _statusMessage.value = "Tap the reference fiducial on the chamber frame"
             return
@@ -466,7 +512,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             tracker.seedArm(tapX, tapY)
         }
-        calibrationStore.update {
+        updateCalibrationField {
             it.copy(
                 armSeedX = if (det.found) det.x else tapX,
                 armSeedY = if (det.found) det.y else tapY,
@@ -491,7 +537,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val x = det?.x ?: tapX
         val y = det?.y ?: tapY
         tracker.seedReference(x, y, area)
-        calibrationStore.update {
+        updateCalibrationField {
             it.copy(
                 refSeedX = x,
                 refSeedY = y,
@@ -514,7 +560,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             is CalibrationValidation.ScaleResult.Valid -> {
                 _scaleOverlay.value = overlay.copy(point2 = point2)
-                calibrationStore.update { it.copy(mmPerPixel = result.mmPerPixel) }
+                updateCalibrationField { it.copy(mmPerPixel = result.mmPerPixel) }
                 _calibrationStep.value = CalibrationStep.SET_ZERO
                 _statusMessage.value = "Place balance at rest, then tap Zero"
             }
@@ -529,7 +575,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            calibrationStore.update { it.copy(zeroXRelPx = xRel) }
+            updateCalibrationField { it.copy(zeroXRelPx = xRel) }
             tracker.resetKalman(0.0)
             resetMaxDeflection()
             if (_appMode.value == AppMode.CALIBRATE &&
@@ -551,7 +597,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val (meterX, meterY) = armMeteringNorm(cal)
             val focusSampled = cameraController.sampleAndLock(meterX, meterY)
             val locked = cameraController.currentLockedSettings()
-            calibrationStore.update {
+            updateCalibrationField {
                 it.copy(
                     cameraLocked = true,
                     exposureTimeNs = locked?.exposureTimeNs ?: it.exposureTimeNs,
@@ -587,7 +633,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val tunedArm = tracker.autoTuneAreaFromTap(gray, cal.armSeedX, cal.armSeedY)
         val tunedRef = tracker.autoTuneAreaFromTap(gray, cal.refSeedX, cal.refSeedY)
         if (tunedArm != null || tunedRef != null) {
-            calibrationStore.update {
+            updateCalibrationField {
                 it.copy(
                     blobAreaMin = tunedArm?.first ?: it.blobAreaMin,
                     blobAreaMax = tunedArm?.second ?: it.blobAreaMax,
@@ -596,7 +642,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
-        seedTrackerFromCalibration(cal, gray)
+        seedTrackerFromCalibration(_calibration.value, gray)
         gray.release()
     }
 
@@ -615,11 +661,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun maybeRestoreTrackerFromStore(cal: CalibrationState, gray: Mat) {
-        if (trackerRestoredFromStore || !cal.calibrationComplete) return
-        if (cal.armSeedX <= 0f || cal.armSeedY <= 0f || cal.refSeedX <= 0f || cal.refSeedY <= 0f) return
-        if (tracker.isFullySeeded) {
-            trackerRestoredFromStore = true
+    private fun maybeRestoreTrackerFromStore(cal: CalibrationState, mode: AppMode, gray: Mat) {
+        if (!CalibrationTransaction.shouldRestoreTrackerFromStore(
+                cal = cal,
+                mode = mode,
+                step = _calibrationStep.value,
+                trackerAlreadyRestored = trackerRestoredFromStore,
+                trackerFullySeeded = tracker.isFullySeeded,
+                calibrationInProgress = calibrationTransaction.isActive,
+            )
+        ) {
+            if (tracker.isFullySeeded && !calibrationTransaction.isActive && cal.calibrationComplete) {
+                trackerRestoredFromStore = true
+            }
             return
         }
         trackerRestoredFromStore = true
@@ -630,13 +684,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cal = _calibration.value
         if (cal.signConfigured) {
             viewModelScope.launch {
-                calibrationStore.update { it.copy(calibrationComplete = true) }
-                _calibrationStep.value = CalibrationStep.DONE
-                _appMode.value = AppMode.LIVE
-                val label = ExperimentCsvFormat.formatSignLabel(cal.signMultiplier)
-                val source = _signSource.value.csvValue()
-                _statusMessage.value =
+                commitActiveCalibration { saved ->
+                    val label = ExperimentCsvFormat.formatSignLabel(saved.signMultiplier)
+                    val source = _signSource.value.csvValue()
                     "Calibration complete — using $source direction ($label)"
+                }
             }
             return
         }
@@ -675,11 +727,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             _signSource.value = SignSource.MANUAL
-            calibrationStore.update {
-                it.copy(signMultiplier = normalized, signConfigured = true)
+            if (calibrationTransaction.isActive) {
+                calibrationTransaction.updateDraft {
+                    it.copy(signMultiplier = normalized, signConfigured = true)
+                }?.let { _calibration.value = it }
+                val label = ExperimentCsvFormat.formatSignLabel(normalized)
+                if (_calibrationStep.value == CalibrationStep.SET_SIGN_NUDGE) {
+                    commitActiveCalibration { "Direction saved ($label) — calibration complete" }
+                } else {
+                    _statusMessage.value = "Direction set ($label)"
+                }
+            } else {
+                calibrationStore.update {
+                    it.copy(signMultiplier = normalized, signConfigured = true)
+                }
+                val label = ExperimentCsvFormat.formatSignLabel(normalized)
+                _statusMessage.value = "Direction saved ($label)"
             }
-            val label = ExperimentCsvFormat.formatSignLabel(normalized)
-            _statusMessage.value = "Direction saved ($label)"
         }
     }
 
@@ -690,11 +754,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return false
         }
         viewModelScope.launch {
-            calibrationStore.update { it.copy(armLengthMm = mm) }
-            if (_calibrationStep.value == CalibrationStep.SET_ARM_LENGTH) {
-                skipArmLengthAndContinue()
+            if (calibrationTransaction.isActive) {
+                calibrationTransaction.updateDraft { it.copy(armLengthMm = mm) }?.let {
+                    _calibration.value = it
+                }
+                if (_calibrationStep.value == CalibrationStep.SET_ARM_LENGTH) {
+                    skipArmLengthAndContinue()
+                } else {
+                    _statusMessage.value = "Arm length set"
+                }
             } else {
-                _statusMessage.value = "Arm length saved"
+                calibrationStore.update { it.copy(armLengthMm = mm) }
+                if (_calibrationStep.value == CalibrationStep.SET_ARM_LENGTH) {
+                    skipArmLengthAndContinue()
+                } else {
+                    _statusMessage.value = "Arm length saved"
+                }
             }
         }
         return true
@@ -853,7 +928,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val lo = minOf(min, max)
         val hi = maxOf(min, max)
         viewModelScope.launch {
-            calibrationStore.update {
+            updateCalibrationField {
                 it.copy(
                     blobAreaMin = lo,
                     blobAreaMax = hi,
@@ -905,6 +980,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetCalibration() {
         viewModelScope.launch {
+            calibrationTransaction.cancel()
             calibrationStore.reset()
             cameraController.unlock()
             tracker.reset()
