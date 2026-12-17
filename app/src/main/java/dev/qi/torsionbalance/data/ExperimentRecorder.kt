@@ -5,6 +5,7 @@ import dev.qi.torsionbalance.CaptureFrameMetadata
 import dev.qi.torsionbalance.SignSource
 import dev.qi.torsionbalance.TrackingResult
 import dev.qi.torsionbalance.vision.LedEdge
+import dev.qi.torsionbalance.vision.LedObservation
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
@@ -39,6 +40,9 @@ class ExperimentRecorder(
 
     @Volatile
     private var recordingOpen: Boolean = false
+    @Volatile
+    private var activeSessionId: Long = 0L
+    private var nextSessionId: Long = 0L
     private var writer: BufferedWriter? = null
     private var currentFile: File? = null
     private var finalizingFile: File? = null
@@ -54,6 +58,9 @@ class ExperimentRecorder(
 
     val isRecording: Boolean
         get() = recordingOpen
+
+    val currentSessionId: Long
+        get() = activeSessionId
 
     val currentExperimentFile: File?
         get() = synchronized(activeFileLock) { currentFile ?: finalizingFile }
@@ -77,7 +84,19 @@ class ExperimentRecorder(
         signMultiplier: Double = 1.0,
         signSource: SignSource = SignSource.SAVED,
         camera: CaptureFrameMetadata? = null,
-    ): File {
+    ): File = startSession(
+        experimentName = experimentName,
+        signMultiplier = signMultiplier,
+        signSource = signSource,
+        camera = camera,
+    ).file
+
+    fun startSession(
+        experimentName: String,
+        signMultiplier: Double = 1.0,
+        signSource: SignSource = SignSource.SAVED,
+        camera: CaptureFrameMetadata? = null,
+    ): StartedRecording {
         synchronized(finalizeLock) {
             stopInternal(writeSummary = true)
             synchronized(writerLock) {
@@ -104,8 +123,10 @@ class ExperimentRecorder(
                     w.write(ExperimentCsvFormat.HEADER)
                     w.newLine()
                 }
+                val sessionId = ++nextSessionId
+                activeSessionId = sessionId
                 recordingOpen = true
-                return file
+                return StartedRecording(file = file, sessionId = sessionId)
             }
         }
     }
@@ -182,6 +203,7 @@ class ExperimentRecorder(
                     }
                     writer = null
                     recordingOpen = false
+                    activeSessionId = 0L
                     timestampClock.reset()
                     synchronized(activeFileLock) {
                         finalizingFile = csvForNotes
@@ -207,6 +229,100 @@ class ExperimentRecorder(
                 finalizingFile = null
             }
         }
+    }
+
+    /**
+     * Atomically records one analyzed frame under [writerLock], serialized with [startSession],
+     * [stop], and [writeMark].
+     *
+     * Timestamp assignment, processed-frame accounting, LED edge rows, camera lock-drop rows,
+     * sample-rate thinning decision, and sample-row writing all happen inside a single critical
+     * section, and only when [expectedSessionId] matches the currently open recording session.
+     * A frame that arrives before recording is active, after Stop, or from a previous session is
+     * skipped without advancing the capture clock or mutating recorder state.
+     */
+    fun recordFrame(
+        expectedSessionId: Long,
+        captureNs: Long,
+        result: TrackingResult,
+        ledLogging: Boolean,
+        ledObs: LedObservation?,
+        camera: CaptureFrameMetadata?,
+        shouldEmitSample: (timestampMs: Long) -> Boolean,
+    ): RecordedFrameResult = synchronized(writerLock) {
+        val w = writer
+        if (!recordingOpen || w == null || expectedSessionId <= 0L || activeSessionId != expectedSessionId) {
+            return RecordedFrameResult.SKIPPED
+        }
+        val captureTs = timestampClock.nextTimestamp(captureNs)
+        val timestampMs = captureTs.timestampMs
+        val ledOn = if (ledLogging) ledObs?.ledOn else null
+        val ledEdge = if (ledLogging) (ledObs?.edge ?: LedEdge.NONE) else LedEdge.NONE
+        val hadOpenHold = triggerAccumulator.hasOpenHold()
+        val frameIndex = processedFrameIndex
+        processedFrameIndex++
+        lastCaptureTimestampMs = timestampMs
+        lastLedOn = ledOn
+        triggerAccumulator.onFrame(
+            timestampMs = timestampMs,
+            frameIndex = frameIndex,
+            captureNs = captureNs,
+            ledLogging = ledLogging,
+            ledOn = ledOn == true,
+            edge = ledEdge,
+            usedCaptureFallback = captureTs.usedFallback,
+        )
+
+        var forceFlush = false
+        if (ledLogging && ledObs != null) {
+            val isFirstRecordedFrame = frameIndex == 0L
+            val emitOn = ledObs.edge == LedEdge.ON || (isFirstRecordedFrame && ledObs.ledOn)
+            if (emitOn) {
+                val note = TriggerSummaryFormat.edgeNote(
+                    triggerAccumulator.isEdgeSuspicious(frameIndex, on = true),
+                )
+                w.write(ExperimentCsvFormat.eventRow(timestampMs, "LED_ON", note, frameIndex, true))
+                w.newLine()
+            }
+            // Skip unmatched OFF (e.g. OFF transition on frame 0 with no open hold).
+            if (ledObs.edge == LedEdge.OFF && hadOpenHold) {
+                val note = TriggerSummaryFormat.edgeNote(
+                    triggerAccumulator.isEdgeSuspicious(frameIndex, on = false),
+                )
+                w.write(ExperimentCsvFormat.eventRow(timestampMs, "LED_OFF", note, frameIndex, false))
+                w.newLine()
+            }
+        }
+
+        if (camera != null) {
+            val drops = lockWatch.onFrame(camera)
+            if (drops.isNotEmpty()) {
+                drops.forEach { drop ->
+                    w.write(ExperimentCsvFormat.lockDropRow(timestampMs, drop, camera, frameIndex, lastLedOn))
+                    w.newLine()
+                }
+                forceFlush = true
+            }
+        }
+
+        val writeSampleRow = ledLogging || shouldEmitSample(timestampMs)
+        if (writeSampleRow) {
+            w.write(ExperimentCsvFormat.sampleRow(timestampMs, result, frameIndex, ledOn, camera))
+            w.newLine()
+            sampleCount++
+        }
+
+        if (forceFlush || writeSampleRow || (ledLogging && ledObs != null)) {
+            flushIfNeeded(force = forceFlush)
+        }
+
+        RecordedFrameResult(
+            recorded = true,
+            sampleWritten = writeSampleRow,
+            timestampMs = timestampMs,
+            frameIndex = frameIndex,
+            sampleCount = sampleCount,
+        )
     }
 
     /**
@@ -283,13 +399,14 @@ class ExperimentRecorder(
         frameIndex: Long,
         ledOn: Boolean?,
         camera: CaptureFrameMetadata? = null,
-    ) {
+    ): Boolean {
         synchronized(writerLock) {
-            val w = writer ?: return
+            val w = writer ?: return false
             w.write(ExperimentCsvFormat.sampleRow(timestampMs, result, frameIndex, ledOn, camera))
             w.newLine()
             sampleCount++
             flushIfNeeded()
+            return true
         }
     }
 
@@ -325,18 +442,20 @@ class ExperimentRecorder(
         }
     }
 
-    fun writeMark(note: String = "", timestampMs: Long? = null, frameIndex: Long? = null) {
+    fun writeMark(note: String = "", timestampMs: Long? = null, frameIndex: Long? = null): Boolean {
         synchronized(writerLock) {
-            val w = writer ?: return
+            val w = writer ?: return false
+            if (!recordingOpen) return false
             markCounter++
-            // Manual MARK uses the last processed frame's capture timestamp (up to
-            // one frame early relative to the button press).
+            // Manual MARK uses the last processed frame's capture timestamp, frame index,
+            // and LED state atomically under writerLock (up to one frame early relative to the press).
             val ts = timestampMs ?: lastCaptureTimestampMs
             val idx = frameIndex ?: (processedFrameIndex - 1).coerceAtLeast(0L)
             val label = note.ifBlank { "mark_$markCounter" }
             w.write(ExperimentCsvFormat.eventRow(ts, "SYNC", label, idx, lastLedOn))
             w.newLine()
             flushIfNeeded(force = true)
+            return true
         }
     }
 
@@ -417,6 +536,29 @@ class ExperimentRecorder(
             writer?.flush()
             lastFlushMs = now
         }
+    }
+}
+
+data class StartedRecording(
+    val file: File,
+    val sessionId: Long,
+)
+
+data class RecordedFrameResult(
+    val recorded: Boolean,
+    val sampleWritten: Boolean,
+    val timestampMs: Long,
+    val frameIndex: Long,
+    val sampleCount: Int,
+) {
+    companion object {
+        val SKIPPED = RecordedFrameResult(
+            recorded = false,
+            sampleWritten = false,
+            timestampMs = 0L,
+            frameIndex = -1L,
+            sampleCount = 0,
+        )
     }
 }
 

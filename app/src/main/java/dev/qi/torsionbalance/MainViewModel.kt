@@ -17,12 +17,12 @@ import dev.qi.torsionbalance.data.CalibrationValidation
 import dev.qi.torsionbalance.data.ExperimentCsvFormat
 import dev.qi.torsionbalance.data.ExperimentFileInfo
 import dev.qi.torsionbalance.data.ExperimentRecorder
+import dev.qi.torsionbalance.data.RecordedFrameResult
 import dev.qi.torsionbalance.data.RecordingLifecycleController
 import dev.qi.torsionbalance.data.RecordingSessionConfig
 import dev.qi.torsionbalance.data.SampleRateThinner
 import dev.qi.torsionbalance.data.TriggerRunAccumulator
 import dev.qi.torsionbalance.vision.FlashDetector
-import dev.qi.torsionbalance.vision.LedEdge
 import dev.qi.torsionbalance.vision.LedObservation
 import dev.qi.torsionbalance.vision.MarkerTrackLogic
 import dev.qi.torsionbalance.vision.MarkerTracker
@@ -36,7 +36,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.opencv.android.OpenCVLoader
@@ -135,14 +134,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val postLockReseed = PostLockReseedCoordinator()
     private val analyzedFrameSeq = AtomicLong(0L)
 
+    private data class ActiveRecordingSession(
+        val sessionId: Long,
+        val config: RecordingSessionConfig,
+    )
+
     @Volatile
-    private var activeRecordingConfig: RecordingSessionConfig? = null
+    private var activeRecordingSession: ActiveRecordingSession? = null
 
     private val recordingLifecycle = RecordingLifecycleController(
-        isRecorderActive = { recorder.isRecording || activeRecordingConfig != null },
+        isRecorderActive = { recorder.isRecording || activeRecordingSession != null },
         stopRecorder = { recorder.stop() },
         onPrepareStop = {
-            activeRecordingConfig = null
+            activeRecordingSession = null
             applyLiveCalibrationToDetectors(_calibration.value)
         },
     )
@@ -156,7 +160,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val effective = calibrationTransaction.onPersistedChanged(state)
                 _calibration.value = effective
                 hydrateSignSource(effective)
-                if (activeRecordingConfig == null) {
+                if (activeRecordingSession == null) {
                     applyLiveCalibrationToDetectors(effective)
                 }
             }
@@ -185,7 +189,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun isRecordingActive(): Boolean =
         _appMode.value == AppMode.RECORDING ||
             recorder.isRecording ||
-            activeRecordingConfig != null ||
+            activeRecordingSession != null ||
             recordingLifecycle.isStopping
 
     private fun rejectIfRecording(): Boolean {
@@ -253,8 +257,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val cal = _calibration.value
-        val mode = _appMode.value
-        val session = activeRecordingConfig
+        val activeSession = activeRecordingSession
+        val session = activeSession?.config
+        val mode = if (activeSession != null) AppMode.RECORDING else _appMode.value
         val flashRoiX = session?.flashRoiX ?: cal.flashRoiX
         val flashRoiY = session?.flashRoiY ?: cal.flashRoiY
         val ledObs = processLedRoi(gray, flashRoiX, flashRoiY)
@@ -268,13 +273,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         maybeRestoreTrackerFromStore(cal, mode, gray)
 
-        val captureTs = if (recorder.isRecording) {
-            recorder.timestampMsForCapture(captureNs)
-        } else {
-            null
-        }
-        val timestampMs = captureTs?.timestampMs ?: 0L
-
         val result = tracker.processFrame(
             gray = gray,
             mmPerPixel = session?.mmPerPixel ?: cal.mmPerPixel,
@@ -283,59 +281,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             armLengthMm = session?.armLengthMm ?: cal.armLengthMm,
             blobAreaMin = session?.blobAreaMin ?: cal.blobAreaMin,
             blobAreaMax = session?.blobAreaMax ?: cal.blobAreaMax,
-            timestampMs = timestampMs,
+            timestampMs = 0L,
             refBlobAreaMin = session?.refBlobAreaMin ?: cal.refBlobAreaMin,
             refBlobAreaMax = session?.refBlobAreaMax ?: cal.refBlobAreaMax,
         )
 
         gray.release()
-        zeroAverager.record(result)
-        _tracking.value = result
+
+        val recorded = if (activeSession != null && session != null) {
+            val ledLogging = session.ledLoggingEnabled
+            // Checked on every processed frame so sample-rate thinning cannot hide a lock drop.
+            val camera = cameraController.captureMetadataFor(captureNs)
+            recorder.recordFrame(
+                expectedSessionId = activeSession.sessionId,
+                captureNs = captureNs,
+                result = result,
+                ledLogging = ledLogging,
+                ledObs = ledObs,
+                camera = camera,
+                shouldEmitSample = { tsMs -> sampleRateThinner.shouldEmit(tsMs, session.sampleRate) },
+            )
+        } else {
+            RecordedFrameResult.SKIPPED
+        }
+
+        val publishedResult = if (recorded.recorded) {
+            result.copy(timestampMs = recorded.timestampMs)
+        } else {
+            result
+        }
+        zeroAverager.record(publishedResult)
+        _tracking.value = publishedResult
         analyzedFrameSeq.incrementAndGet()
 
-        result.displacementMmFilt?.let { d ->
+        publishedResult.displacementMmFilt?.let { d ->
             val cur = _maxDeflectionMm.value
             if (cur == null || abs(d) > abs(cur)) {
                 _maxDeflectionMm.value = d
             }
         }
 
-        if (mode == AppMode.RECORDING && recorder.isRecording && captureTs != null) {
-            val ledLogging = session?.ledLoggingEnabled ?: (cal.flashAutoMark && cal.flashRoiX >= 0)
-            val ledOn = if (ledLogging) ledObs?.ledOn else null
-            val ledEdge = if (ledLogging) (ledObs?.edge ?: LedEdge.NONE) else LedEdge.NONE
-            val hadOpenHold = recorder.hasOpenHold()
-            val frameIndex = recorder.noteProcessedFrame(
-                timestampMs = timestampMs,
-                captureNs = captureNs,
-                ledLogging = ledLogging,
-                ledOn = ledOn,
-                ledEdge = ledEdge,
-                usedCaptureFallback = captureTs.usedFallback,
-            )
-            if (ledLogging && ledObs != null) {
-                recorder.writeLedEdgeIfNeeded(
-                    timestampMs = timestampMs,
-                    frameIndex = frameIndex,
-                    ledOn = ledObs.ledOn,
-                    edge = ledObs.edge,
-                    isFirstRecordedFrame = frameIndex == 0L,
-                    hadOpenHoldBeforeFrame = hadOpenHold,
-                )
-            }
-            // Checked on every processed frame so sample-rate thinning cannot hide a lock drop.
-            val camera = cameraController.captureMetadataFor(captureNs)
-            recorder.noteCameraState(timestampMs, frameIndex, camera)
-            // LED state must be on every processed frame; sample-rate thinning would drop edges.
-            val sampleRate = session?.sampleRate ?: cal.sampleRate
-            if (ledLogging || sampleRateThinner.shouldEmit(timestampMs, sampleRate)) {
-                recorder.writeSample(result, timestampMs, frameIndex, ledOn, camera)
-                _recordingSampleCount.update { it + 1 }
-            }
-            _recordingElapsedMs.value = timestampMs
+        if (recorded.recorded && activeRecordingSession?.sessionId == activeSession?.sessionId) {
+            _recordingSampleCount.value = recorded.sampleCount
+            _recordingElapsedMs.value = recorded.timestampMs
         }
 
-        handleCalibrationFrame(result)
+        handleCalibrationFrame(publishedResult)
     }
 
     private fun processLedRoi(gray: Mat, flashRoiX: Int, flashRoiY: Int): LedObservation? {
@@ -404,10 +395,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startCalibration() {
-        val wasRecording = _appMode.value == AppMode.RECORDING || recorder.isRecording || activeRecordingConfig != null
+        val wasRecording = _appMode.value == AppMode.RECORDING || recorder.isRecording || activeRecordingSession != null
+        activeRecordingSession = null
         _appMode.value = AppMode.CALIBRATE
         if (wasRecording) {
-            activeRecordingConfig = null
             viewModelScope.launch {
                 recordingLifecycle.ensureClosedForModeAsync(AppMode.RECORDING, AppMode.CALIBRATE)
                 refreshExperiments()
@@ -799,10 +790,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun beginSignNudge(prompt: String) {
-        val wasRecording = _appMode.value == AppMode.RECORDING || recorder.isRecording || activeRecordingConfig != null
+        val wasRecording = _appMode.value == AppMode.RECORDING || recorder.isRecording || activeRecordingSession != null
+        activeRecordingSession = null
         _appMode.value = AppMode.CALIBRATE
         if (wasRecording) {
-            activeRecordingConfig = null
             viewModelScope.launch {
                 recordingLifecycle.ensureClosedForModeAsync(AppMode.RECORDING, AppMode.CALIBRATE)
                 refreshExperiments()
@@ -924,19 +915,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         resetMaxDeflection()
         val session = RecordingSessionConfig.fromCalibration(cal)
         applySessionConfigToDetectors(session)
-        activeRecordingConfig = session
         val source = _signSource.value.let {
             if (it == SignSource.NONE) SignSource.SAVED else it
         }
-        recorder.start(
+        val started = recorder.startSession(
             name,
             signMultiplier = session.signMultiplier,
             signSource = source,
             camera = cameraController.latestCaptureMetadata(),
         )
-        _appMode.value = AppMode.RECORDING
         _recordingSampleCount.value = 0
         _recordingElapsedMs.value = 0L
+        activeRecordingSession = ActiveRecordingSession(started.sessionId, session)
+        _appMode.value = AppMode.RECORDING
         _statusMessage.value = "Recording: $name"
         refreshExperiments()
     }
@@ -945,7 +936,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (recordingLifecycle.isStopping) return
         val wasRecording = _appMode.value == AppMode.RECORDING ||
             recorder.isRecording ||
-            activeRecordingConfig != null
+            activeRecordingSession != null
+        activeRecordingSession = null
         _appMode.value = AppMode.LIVE
         if (!wasRecording) return
         _statusMessage.value = "Stopping recording…"
@@ -959,15 +951,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun markEvent(note: String = "") {
-        if (!recorder.isRecording) {
-            _statusMessage.value = "Start recording before MARK"
-            return
+        val written = recorder.writeMark(note = note)
+        _statusMessage.value = if (written) {
+            "MARK event written"
+        } else {
+            "Start recording before MARK"
         }
-        recorder.writeMark(
-            note = note,
-            timestampMs = recorder.lastTimestampMs(),
-        )
-        _statusMessage.value = "MARK event written"
     }
 
     fun armFlashRoiTap() {
