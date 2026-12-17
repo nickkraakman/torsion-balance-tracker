@@ -113,6 +113,33 @@ class TriggerRunAccumulatorTest {
         assertEquals(31L, summary.processedFrames)
         assertEquals(30.303, summary.measuredFps, 0.05)
     }
+
+    /**
+     * Regression for A-H03: turning LED logging off mid-run while a hold is open must close
+     * the open hold at the last logged frame instead of leaving it open until recording stops.
+     */
+    @Test
+    fun disablingLedLoggingMidRun_closesOpenHoldInsteadOfStickingUntilStop() {
+        val acc = TriggerRunAccumulator(suspiciousHoldMs = 30_000L)
+        acc.onFrame(0L, 0L, 1_000L, ledLogging = true, ledOn = true, edge = LedEdge.ON)
+        acc.onFrame(500L, 15L, 501_000L, ledLogging = true, ledOn = true, edge = LedEdge.NONE)
+        assertTrue(acc.hasOpenHold())
+
+        // LED logging disabled mid-run while the hold was open.
+        acc.onFrame(1_000L, 30L, 1_001_000L, ledLogging = false, ledOn = false, edge = LedEdge.NONE)
+        assertFalse("open hold must close immediately when LED logging turns off", acc.hasOpenHold())
+
+        // Recording continues for a full minute after logging was disabled.
+        acc.onFrame(60_000L, 1800L, 60_001_000L, ledLogging = false, ledOn = false, edge = LedEdge.NONE)
+        val summary = acc.finish(stopTimestampMs = 60_000L, stopFrameIndex = 1800L)
+
+        assertEquals(1, summary.pressCount)
+        assertEquals(500L, summary.totalLedOnMs)
+        assertEquals(0, summary.suspiciousLongHolds)
+        assertEquals(listOf("ON", "OFF"), summary.edges.map { it.state })
+        assertEquals(500L, summary.edges.last().timestampMs)
+        assertEquals(15L, summary.edges.last().frameIndex)
+    }
 }
 
 class TriggerSummaryFormatTest {

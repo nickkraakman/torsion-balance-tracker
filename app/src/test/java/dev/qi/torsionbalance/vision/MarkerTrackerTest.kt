@@ -309,6 +309,196 @@ class MarkerTrackerTest {
         assertEquals(100.0, result.threshold!!, 0.0)
     }
 
+    /**
+     * Regression for A-H01: hiding the arm dot must never let the arm tracker lock onto the
+     * reference dot (even at 40/80/120 px separation). It must report HELD then ARM_LOST,
+     * and recover cleanly once the real arm dot returns.
+     */
+    @Test
+    fun occludedArm_neverStealsReference_transitionsHeldToArmLost_andRecoversWhenArmReturns() {
+        val refX = 200.0
+        val y = 200.0
+        for (sep in listOf(40.0, 80.0, 120.0, 200.0, 300.0)) {
+            for (occludeFrames in listOf(3, 15, 60)) {
+                val localTracker = MarkerTracker(
+                    config = MarkerTrackLogic.Config(
+                        lostFrameThreshold = 10,
+                        armJumpMaxPx = 20f,
+                        refJumpMaxPx = 3f,
+                    ),
+                )
+                try {
+                    val armX = refX + sep
+                    localTracker.seedArm(armX.toFloat(), y.toFloat(), expectedArea = 200.0)
+                    localTracker.seedReference(refX.toFloat(), y.toFloat(), expectedArea = 200.0)
+
+                    fun step(armPresent: Boolean, ax: Double = armX) = localTracker.processFrame(
+                        gray = brightFrame().also { m ->
+                            if (armPresent) Imgproc.circle(m, Point(ax, y), 8, Scalar(20.0), -1)
+                            Imgproc.circle(m, Point(refX, y), 8, Scalar(20.0), -1)
+                        },
+                        mmPerPixel = 0.1,
+                        zeroXRelPx = sep,
+                        signMultiplier = 1.0,
+                        armLengthMm = 100.0,
+                        blobAreaMin = 20.0,
+                        blobAreaMax = 8000.0,
+                        timestampMs = 0L,
+                    )
+
+                    val start = step(armPresent = true)
+                    assertEquals("sep=$sep start", TrackingFlags.OK, start.flags)
+                    assertEquals("sep=$sep start armX", armX.toFloat(), start.arm.x, 1.5f)
+                    assertEquals("sep=$sep start disp", 0.0, start.displacementMmRaw!!, 0.2)
+
+                    for (i in 1..occludeFrames) {
+                        val r = step(armPresent = false)
+                        assertFalse(
+                            "sep=$sep occlude=$occludeFrames frame=$i stole ref at x=${r.arm.x}",
+                            r.arm.found,
+                        )
+                        assertEquals(
+                            "sep=$sep occlude=$occludeFrames frame=$i disp must be null",
+                            null,
+                            r.displacementMmRaw,
+                        )
+                        assertEquals(
+                            "sep=$sep occlude=$occludeFrames frame=$i arm.x must stay at last position",
+                            armX.toFloat(),
+                            r.arm.x,
+                            1.5f,
+                        )
+                        val expectedFlag = if (i < 10) TrackingFlags.HELD else TrackingFlags.ARM_LOST
+                        assertEquals(
+                            "sep=$sep occlude=$occludeFrames frame=$i flag",
+                            expectedFlag,
+                            r.flags,
+                        )
+                    }
+
+                    // When the real arm returns, tracking recovers onto the arm, not the reference.
+                    var recovered = step(armPresent = true)
+                    repeat(29) { recovered = step(armPresent = true) }
+                    assertEquals("sep=$sep occlude=$occludeFrames recover flag", TrackingFlags.OK, recovered.flags)
+                    assertTrue("sep=$sep occlude=$occludeFrames recover armFound", recovered.arm.found)
+                    assertEquals("sep=$sep occlude=$occludeFrames recover armX", armX.toFloat(), recovered.arm.x, 1.5f)
+                    assertEquals("sep=$sep occlude=$occludeFrames recover disp", 0.0, recovered.displacementMmRaw!!, 0.2)
+                } finally {
+                    localTracker.release()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun armLargeContinuousMotion_tracksEveryFrameNearAndFarFromReference() {
+        val refX = 200.0
+        val y = 200.0
+        tracker.seedArm(230f, y.toFloat(), expectedArea = 200.0)
+        tracker.seedReference(refX.toFloat(), y.toFloat(), expectedArea = 200.0)
+
+        // Swing arm continuously from 230 px (30 px from ref) out to 430 px (230 px from ref) and back.
+        val positions = (230..430 step 8) + (422 downTo 230 step 8)
+        for (ax in positions) {
+            val r = process(brightFrameWithDots(armX = ax.toDouble(), armY = y, refX = refX, refY = y))
+            assertEquals("ax=$ax", TrackingFlags.OK, r.flags)
+            assertTrue("ax=$ax", r.arm.found)
+            assertEquals("ax=$ax", ax.toFloat(), r.arm.x, 1.5f)
+        }
+    }
+
+    @Test
+    fun armLost_distantReacquisitionRequiresConsecutiveFrames_ignoresSingleFrameFlash() {
+        val refX = 200.0
+        val armX = 320.0
+        val y = 200.0
+        tracker.seedArm(armX.toFloat(), y.toFloat(), expectedArea = 200.0)
+        tracker.seedReference(refX.toFloat(), y.toFloat(), expectedArea = 200.0)
+        assertEquals(TrackingFlags.OK, process(brightFrameWithDots(armX, y, refX, y)).flags)
+
+        val refOnly = brightFrame().also {
+            Imgproc.circle(it, Point(refX, y), 8, Scalar(20.0), -1)
+        }
+        repeat(12) { process(refOnly) }
+        val lost = process(refOnly)
+        assertEquals(TrackingFlags.ARM_LOST, lost.flags)
+
+        // Single-frame flash 70 px away must not reacquire.
+        val flash = process(brightFrameWithDots(armX + 70.0, y, refX, y))
+        assertEquals(TrackingFlags.ARM_LOST, flash.flags)
+        assertFalse(flash.arm.found)
+        assertEquals(armX.toFloat(), flash.arm.x, 1.5f)
+
+        // Next frame flash is gone -> stays lost at original arm position.
+        val afterFlash = process(refOnly)
+        assertEquals(TrackingFlags.ARM_LOST, afterFlash.flags)
+        assertEquals(armX.toFloat(), afterFlash.arm.x, 1.5f)
+
+        // Real arm reappears 70 px away and persists -> confirmed on 2nd consecutive frame.
+        val re1 = process(brightFrameWithDots(armX + 70.0, y, refX, y))
+        assertEquals(TrackingFlags.ARM_LOST, re1.flags)
+        val re2 = process(brightFrameWithDots(armX + 70.0, y, refX, y))
+        assertEquals(TrackingFlags.OK, re2.flags)
+        assertTrue(re2.arm.found)
+        assertEquals((armX + 70.0).toFloat(), re2.arm.x, 1.5f)
+    }
+
+    /**
+     * Regression for C3 / H11: a 3 mm dot vs 5 mm dot differ by ~2.78x in area (outside 0.5x..2x).
+     * Tuning blob-area bounds per marker allows both combinations to track cleanly.
+     */
+    @Test
+    fun differentSizedArmAndReferenceDots_trackedWithPerMarkerAreaBounds() {
+        for ((armRadius, refRadius) in listOf(6 to 10, 10 to 6)) {
+            val localTracker = MarkerTracker(
+                config = MarkerTrackLogic.Config(
+                    lostFrameThreshold = 10,
+                    armJumpMaxPx = 20f,
+                    refJumpMaxPx = 3f,
+                ),
+            )
+            try {
+                val frame = brightFrame()
+                Imgproc.circle(frame, Point(400.0, 200.0), armRadius, Scalar(20.0), -1)
+                Imgproc.circle(frame, Point(200.0, 200.0), refRadius, Scalar(20.0), -1)
+
+                val armBounds = localTracker.autoTuneAreaFromTap(frame, 400f, 200f)!!
+                val refBounds = localTracker.autoTuneAreaFromTap(frame, 200f, 200f)!!
+                val armArea = localTracker.measureAreaAt(frame, 400f, 200f)!!
+                val refArea = localTracker.measureAreaAt(frame, 200f, 200f)!!
+
+                // Sanity: the old bug applied armBounds to the reference, which excludes refArea.
+                assertTrue(
+                    "expected refArea=$refArea outside armBounds=$armBounds for ($armRadius,$refRadius)",
+                    refArea < armBounds.first || refArea > armBounds.second,
+                )
+
+                localTracker.seedArm(400f, 200f, expectedArea = armArea)
+                localTracker.seedReference(200f, 200f, expectedArea = refArea)
+
+                repeat(5) { i ->
+                    val r = localTracker.processFrame(
+                        gray = frame,
+                        mmPerPixel = 0.1,
+                        zeroXRelPx = 200.0,
+                        signMultiplier = 1.0,
+                        armLengthMm = 100.0,
+                        blobAreaMin = armBounds.first,
+                        blobAreaMax = armBounds.second,
+                        timestampMs = i * 33L,
+                        refBlobAreaMin = refBounds.first,
+                        refBlobAreaMax = refBounds.second,
+                    )
+                    assertEquals("r=($armRadius,$refRadius) frame=$i", TrackingFlags.OK, r.flags)
+                    assertTrue("r=($armRadius,$refRadius) arm found", r.arm.found)
+                    assertTrue("r=($armRadius,$refRadius) ref found", r.reference.found)
+                }
+            } finally {
+                localTracker.release()
+            }
+        }
+    }
+
     private fun process(gray: Mat) = tracker.processFrame(
         gray = gray,
         mmPerPixel = 0.1,

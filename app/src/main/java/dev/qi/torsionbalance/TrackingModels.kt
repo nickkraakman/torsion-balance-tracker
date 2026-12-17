@@ -123,6 +123,8 @@ data class CaptureFrameMetadata(
     val aeMode: Int? = null,
     val aeLock: Boolean? = null,
     val awbLock: Boolean? = null,
+    /** Raw `CONTROL_AF_MODE`; 0 (OFF) means manual focus distance is active. */
+    val afMode: Int? = null,
 )
 
 data class TrackingResult(
@@ -154,6 +156,8 @@ data class CalibrationState(
     val refSeedY: Float = 0f,
     val blobAreaMin: Double = 20.0,
     val blobAreaMax: Double = 8000.0,
+    val refBlobAreaMin: Double = 20.0,
+    val refBlobAreaMax: Double = 8000.0,
     val cameraLocked: Boolean = false,
     /** Manual AE exposure time (ns) captured at Lock Camera; restored on restart. */
     val exposureTimeNs: Long = 0L,

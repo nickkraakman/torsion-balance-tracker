@@ -24,6 +24,8 @@ class LightingStepDetector(private var params: Params = Params()) {
         val settleRange: Double = DEFAULT_SETTLE_RANGE,
         /** Force the event to end so a flickering light cannot hold tracking forever. */
         val maxEventFrames: Int = DEFAULT_MAX_EVENT_FRAMES,
+        /** Cooldown frames after a timeout exit before another lighting event can trigger. */
+        val timeoutCooldownFrames: Int = DEFAULT_TIMEOUT_COOLDOWN_FRAMES,
     )
 
     var baseline: Double? = null
@@ -33,6 +35,8 @@ class LightingStepDetector(private var params: Params = Params()) {
         private set
 
     private var eventFrames = 0
+    private var cooldownRemaining = 0
+    private var flickerFloor = 0.0
     private val recent = ArrayDeque<Double>()
 
     fun updateParams(params: Params) {
@@ -43,6 +47,8 @@ class LightingStepDetector(private var params: Params = Params()) {
         baseline = null
         inEvent = false
         eventFrames = 0
+        cooldownRemaining = 0
+        flickerFloor = 0.0
         recent.clear()
     }
 
@@ -58,12 +64,24 @@ class LightingStepDetector(private var params: Params = Params()) {
             return false
         }
         if (!inEvent) {
-            if (abs(frameMean - base) > stepThreshold(base)) {
+            val deviation = abs(frameMean - base)
+            if (cooldownRemaining > 0) {
+                cooldownRemaining--
+                baseline = base + params.baselineAlpha * (frameMean - base)
+                return false
+            }
+            val normalThreshold = stepThreshold(base)
+            val effectiveThreshold = max(normalThreshold, flickerFloor)
+            if (deviation > effectiveThreshold) {
                 inEvent = true
                 eventFrames = 0
                 recent.clear()
             } else {
                 baseline = base + params.baselineAlpha * (frameMean - base)
+                if (flickerFloor > 0.0 && deviation <= normalThreshold) {
+                    flickerFloor *= FLICKER_DECAY
+                    if (flickerFloor < 0.1) flickerFloor = 0.0
+                }
                 return false
             }
         }
@@ -73,9 +91,20 @@ class LightingStepDetector(private var params: Params = Params()) {
         while (recent.size > params.settleFrames) recent.removeFirst()
         val settled = recent.size >= params.settleFrames &&
             (recent.max() - recent.min()) <= params.settleRange
-        if (settled || eventFrames >= params.maxEventFrames) {
+        val timedOut = !settled && eventFrames >= params.maxEventFrames
+        if (settled) {
             inEvent = false
             baseline = frameMean
+            flickerFloor = 0.0
+            cooldownRemaining = 0
+            recent.clear()
+        } else if (timedOut) {
+            inEvent = false
+            val avg = recent.average()
+            val halfSwing = (recent.max() - recent.min()) / 2.0
+            baseline = avg
+            flickerFloor = max(flickerFloor, (halfSwing * FLICKER_MARGIN).coerceAtMost(MAX_FLICKER_FLOOR))
+            cooldownRemaining = params.timeoutCooldownFrames.coerceAtLeast(0)
             recent.clear()
         }
         return true
@@ -90,5 +119,9 @@ class LightingStepDetector(private var params: Params = Params()) {
         const val DEFAULT_SETTLE_FRAMES = 10
         const val DEFAULT_SETTLE_RANGE = 1.5
         const val DEFAULT_MAX_EVENT_FRAMES = 150
+        const val DEFAULT_TIMEOUT_COOLDOWN_FRAMES = 60
+        private const val FLICKER_MARGIN = 1.2
+        private const val FLICKER_DECAY = 0.98
+        private const val MAX_FLICKER_FLOOR = 40.0
     }
 }

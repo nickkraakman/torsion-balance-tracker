@@ -30,8 +30,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import dev.qi.torsionbalance.AppMode
 import dev.qi.torsionbalance.MainViewModel
 import dev.qi.torsionbalance.SampleRate
+import dev.qi.torsionbalance.data.CalibrationValidation
 import dev.qi.torsionbalance.data.ExperimentCsvFormat
 import dev.qi.torsionbalance.vision.KalmanFilter1D
 import dev.qi.torsionbalance.vision.MarkerTrackLogic
@@ -45,13 +47,17 @@ fun SettingsScreen(
     onBack: () -> Unit,
 ) {
     val calibration by viewModel.calibration.collectAsState()
+    val appMode by viewModel.appMode.collectAsState()
     val ledMonitor by viewModel.ledMonitor.collectAsState()
     val signSource by viewModel.signSource.collectAsState()
+    val isRecording = appMode == AppMode.RECORDING
     val context = LocalContext.current
 
     var armLength by remember { mutableStateOf("") }
+    var armLengthError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(calibration.armLengthMm) {
         armLength = if (calibration.armLengthMm > 0) calibration.armLengthMm.toString() else ""
+        armLengthError = null
     }
 
     var blobMin by remember { mutableStateOf(calibration.blobAreaMin.toFloat()) }
@@ -86,8 +92,10 @@ fun SettingsScreen(
                 title = { Text("Settings") },
                 navigationIcon = {
                     Button(onClick = {
-                        // Persist pending LED threshold (toggle already writes immediately).
-                        viewModel.updateFlashSettings(flashEnabled, flashThreshold.toInt())
+                        if (!isRecording) {
+                            // Persist pending LED threshold (toggle already writes immediately).
+                            viewModel.updateFlashSettings(flashEnabled, flashThreshold.toInt())
+                        }
                         onBack()
                     }) { Text("Back") }
                 },
@@ -101,6 +109,12 @@ fun SettingsScreen(
                 .padding(16.dp)
                 .verticalScroll(rememberScrollState()),
         ) {
+            if (isRecording) {
+                Text(
+                    "Recording in progress — measurement settings are locked until Stop.",
+                    modifier = Modifier.padding(bottom = 12.dp),
+                )
+            }
             Text("Scale: ${calibration.mmPerPixel} mm/px")
             Text("Zero x_rel: ${calibration.zeroXRelPx} px")
 
@@ -124,6 +138,7 @@ fun SettingsScreen(
                 RadioButton(
                     selected = calibration.signConfigured && calibration.signMultiplier > 0,
                     onClick = { viewModel.setSignMultiplier(1.0) },
+                    enabled = !isRecording,
                 )
                 Text("+1 (xRel ↑ → +θ)")
             }
@@ -131,6 +146,7 @@ fun SettingsScreen(
                 RadioButton(
                     selected = calibration.signConfigured && calibration.signMultiplier < 0,
                     onClick = { viewModel.setSignMultiplier(-1.0) },
+                    enabled = !isRecording,
                 )
                 Text("−1 (xRel ↑ → −θ)")
             }
@@ -139,19 +155,33 @@ fun SettingsScreen(
                     viewModel.recalibrateDirection()
                     onBack()
                 },
+                enabled = !isRecording,
                 modifier = Modifier.padding(vertical = 8.dp),
             ) { Text("Recalibrate direction") }
 
             OutlinedTextField(
                 value = armLength,
-                onValueChange = { armLength = it },
+                onValueChange = {
+                    armLength = it
+                    armLengthError = null
+                },
+                enabled = !isRecording,
+                isError = armLengthError != null,
+                supportingText = armLengthError?.let { msg -> { Text(msg) } },
                 label = { Text("Arm length (mm)") },
                 modifier = Modifier.fillMaxWidth(),
             )
             Button(
                 onClick = {
-                    armLength.toDoubleOrNull()?.let { viewModel.setArmLength(it) }
+                    val parsed = CalibrationValidation.parsePositiveFiniteMm(armLength)
+                    if (parsed == null) {
+                        armLengthError = "Arm length must be a positive number (mm)"
+                    } else {
+                        armLengthError = null
+                        viewModel.setArmLength(parsed)
+                    }
                 },
+                enabled = !isRecording,
                 modifier = Modifier.padding(vertical = 8.dp),
             ) { Text("Save arm length") }
 
@@ -161,6 +191,7 @@ fun SettingsScreen(
                     RadioButton(
                         selected = calibration.sampleRate == rate,
                         onClick = { viewModel.updateSampleRate(rate) },
+                        enabled = !isRecording,
                     )
                     Text(rate.name)
                 }
@@ -170,12 +201,14 @@ fun SettingsScreen(
             Slider(
                 value = kalmanProcessLog,
                 onValueChange = { kalmanProcessLog = it },
+                enabled = !isRecording,
                 valueRange = -4f..0f,
             )
             Text("Kalman measurement noise (log₁₀): ${"%.2f".format(kalmanMeasLog)}")
             Slider(
                 value = kalmanMeasLog,
                 onValueChange = { kalmanMeasLog = it },
+                enabled = !isRecording,
                 valueRange = -4f..0f,
             )
             Button(
@@ -185,6 +218,7 @@ fun SettingsScreen(
                         measurementNoise = 10.0.pow(kalmanMeasLog.toDouble()),
                     )
                 },
+                enabled = !isRecording,
             ) { Text("Apply Kalman tuning") }
             Text(
                 "Defaults: process=${KalmanFilter1D.DEFAULT_PROCESS_NOISE}, " +
@@ -193,10 +227,23 @@ fun SettingsScreen(
             )
 
             Text("Blob area min: ${blobMin.toInt()}", modifier = Modifier.padding(top = 16.dp))
-            Slider(value = blobMin, onValueChange = { blobMin = it }, valueRange = 5f..500f)
+            Slider(
+                value = blobMin,
+                onValueChange = { blobMin = it },
+                enabled = !isRecording,
+                valueRange = 5f..500f,
+            )
             Text("Blob area max: ${blobMax.toInt()}")
-            Slider(value = blobMax, onValueChange = { blobMax = it }, valueRange = 500f..20000f)
-            Button(onClick = { viewModel.updateBlobAreas(blobMin.toDouble(), blobMax.toDouble()) }) {
+            Slider(
+                value = blobMax,
+                onValueChange = { blobMax = it },
+                enabled = !isRecording,
+                valueRange = 500f..20000f,
+            )
+            Button(
+                onClick = { viewModel.updateBlobAreas(blobMin.toDouble(), blobMax.toDouble()) },
+                enabled = !isRecording,
+            ) {
                 Text("Apply blob filters")
             }
 
@@ -226,6 +273,7 @@ fun SettingsScreen(
             Slider(
                 value = lostFrames,
                 onValueChange = { lostFrames = it },
+                enabled = !isRecording,
                 valueRange = MarkerTrackLogic.LOST_FRAME_MIN.toFloat()..
                     MarkerTrackLogic.LOST_FRAME_MAX.toFloat(),
             )
@@ -233,12 +281,14 @@ fun SettingsScreen(
             Slider(
                 value = armJump,
                 onValueChange = { armJump = it },
+                enabled = !isRecording,
                 valueRange = MarkerTrackLogic.ARM_JUMP_MIN_PX..MarkerTrackLogic.ARM_JUMP_MAX_PX,
             )
             Text("Reference jump gate (px): ${"%.1f".format(refJump)}")
             Slider(
                 value = refJump,
                 onValueChange = { refJump = it },
+                enabled = !isRecording,
                 valueRange = MarkerTrackLogic.REF_JUMP_MIN_PX..MarkerTrackLogic.REF_JUMP_MAX_PX,
             )
             Button(
@@ -249,6 +299,7 @@ fun SettingsScreen(
                         refJumpMaxPx = refJump,
                     )
                 },
+                enabled = !isRecording,
             ) { Text("Apply tracking robustness") }
 
             Text("Trigger LED logging", modifier = Modifier.padding(top = 16.dp))
@@ -265,6 +316,7 @@ fun SettingsScreen(
                         // Persist immediately — local-only state was discarded on navigate/ROI set.
                         viewModel.updateFlashSettings(enabled, flashThreshold.toInt())
                     },
+                    enabled = !isRecording,
                 )
                 Text(
                     if (flashEnabled) "Enabled" else "Disabled",
@@ -275,18 +327,25 @@ fun SettingsScreen(
             Slider(
                 value = flashThreshold,
                 onValueChange = { flashThreshold = it },
+                enabled = !isRecording,
                 valueRange = 10f..120f,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = {
-                    viewModel.updateFlashSettings(flashEnabled, flashThreshold.toInt())
-                }) { Text("Apply LED settings") }
-                Button(onClick = {
-                    // Flush toggle + threshold before leaving so ROI set cannot drop them.
-                    viewModel.updateFlashSettings(flashEnabled, flashThreshold.toInt())
-                    viewModel.armFlashRoiTap()
-                    onBack()
-                }) { Text("Set LED region") }
+                Button(
+                    onClick = {
+                        viewModel.updateFlashSettings(flashEnabled, flashThreshold.toInt())
+                    },
+                    enabled = !isRecording,
+                ) { Text("Apply LED settings") }
+                Button(
+                    onClick = {
+                        // Flush toggle + threshold before leaving so ROI set cannot drop them.
+                        viewModel.updateFlashSettings(flashEnabled, flashThreshold.toInt())
+                        viewModel.armFlashRoiTap()
+                        onBack()
+                    },
+                    enabled = !isRecording,
+                ) { Text("Set LED region") }
             }
             if (calibration.flashRoiX >= 0) {
                 Text(
@@ -341,6 +400,7 @@ fun SettingsScreen(
 
             Button(
                 onClick = { viewModel.resetCalibration() },
+                enabled = !isRecording,
                 modifier = Modifier.padding(top = 8.dp),
             ) { Text("Reset calibration") }
         }

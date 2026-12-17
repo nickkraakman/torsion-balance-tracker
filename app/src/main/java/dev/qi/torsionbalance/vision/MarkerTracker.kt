@@ -13,6 +13,7 @@ import org.opencv.core.Rect
 import org.opencv.core.Scalar
 import org.opencv.imgproc.Imgproc
 import kotlin.math.atan2
+import kotlin.math.hypot
 
 /**
  * Dual-marker tracker: arm marker + fixed reference fiducial on chamber frame.
@@ -31,6 +32,36 @@ class MarkerTracker(
         /** Gap (px) between the blob edge and the background ring, to skip blurred edge pixels. */
         private const val BG_RING_GAP = 2
         private const val BG_RING_MIN_WIDTH = 4
+
+        /**
+         * Mean luma of [gray] excluding [excludeRoi] (e.g. the trigger LED region) so LED
+         * transitions cannot perturb whole-frame lighting-step detection.
+         */
+        internal fun meanExcludingRoi(gray: Mat, excludeRoi: Rect?): Double {
+            val cols = gray.cols()
+            val rows = gray.rows()
+            val totalPixels = cols.toLong() * rows.toLong()
+            if (totalPixels <= 0L) return 0.0
+            if (excludeRoi == null || excludeRoi.width <= 0 || excludeRoi.height <= 0) {
+                return Core.mean(gray).`val`[0]
+            }
+            val x0 = excludeRoi.x.coerceIn(0, cols)
+            val y0 = excludeRoi.y.coerceIn(0, rows)
+            val x1 = (excludeRoi.x + excludeRoi.width).coerceIn(x0, cols)
+            val y1 = (excludeRoi.y + excludeRoi.height).coerceIn(y0, rows)
+            val excludedPixels = (x1 - x0).toLong() * (y1 - y0).toLong()
+            if (excludedPixels <= 0L || excludedPixels >= totalPixels) {
+                return Core.mean(gray).`val`[0]
+            }
+            val totalSum = Core.sumElems(gray).`val`[0]
+            val roiSub = gray.submat(Rect(x0, y0, x1 - x0, y1 - y0))
+            val roiSum = try {
+                Core.sumElems(roiSub).`val`[0]
+            } finally {
+                roiSub.release()
+            }
+            return (totalSum - roiSum) / (totalPixels - excludedPixels).toDouble()
+        }
     }
 
     private val armThreshold = ContrastThreshold(config.threshold)
@@ -48,8 +79,13 @@ class MarkerTracker(
 
     private var armLostFrames = 0
     private var refLostFrames = 0
+    private var pendingArmReacquireX: Float? = null
+    private var pendingArmReacquireY: Float? = null
 
     private var frameIndex = 0L
+
+    private val stateLock = Any()
+    private var released = false
 
     private val binary = Mat()
     private val blurred = Mat()
@@ -59,7 +95,16 @@ class MarkerTracker(
     /** Created on first use: the tracker is constructed before OpenCV is loaded. */
     private var ringKernel: Mat? = null
 
-    fun updateConfig(config: MarkerTrackLogic.Config) {
+    data class TapSeedResult(
+        val x: Float,
+        val y: Float,
+        val tunedBounds: Pair<Double, Double>?,
+    )
+
+    internal val isReleased: Boolean
+        get() = synchronized(stateLock) { released }
+
+    fun updateConfig(config: MarkerTrackLogic.Config) = synchronized(stateLock) {
         this.config = config
         armThreshold.updateParams(config.threshold)
         refThreshold.updateParams(config.threshold)
@@ -68,21 +113,23 @@ class MarkerTracker(
 
     /** Learned binarization threshold for the arm marker (null until it has been seen). */
     val armLearnedThreshold: Double?
-        get() = armThreshold.threshold
+        get() = synchronized(stateLock) { armThreshold.threshold }
 
     val refLearnedThreshold: Double?
-        get() = refThreshold.threshold
+        get() = synchronized(stateLock) { refThreshold.threshold }
 
-    fun seedArm(x: Float, y: Float, expectedArea: Double? = null) {
+    fun seedArm(x: Float, y: Float, expectedArea: Double? = null) = synchronized(stateLock) {
         armCenterX = x
         armCenterY = y
         armSeeded = true
         armLostFrames = 0
+        pendingArmReacquireX = null
+        pendingArmReacquireY = null
         armThreshold.reset()
         if (expectedArea != null) expectedArmArea = expectedArea
     }
 
-    fun seedReference(x: Float, y: Float, expectedArea: Double? = null) {
+    fun seedReference(x: Float, y: Float, expectedArea: Double? = null) = synchronized(stateLock) {
         refCenterX = x
         refCenterY = y
         refSeeded = true
@@ -91,28 +138,69 @@ class MarkerTracker(
         if (expectedArea != null) expectedRefArea = expectedArea
     }
 
-    fun resetKalman(value: Double = 0.0) {
+    fun resetKalman(value: Double = 0.0) = synchronized(stateLock) {
         kalman.reset(value)
     }
 
     val isFullySeeded: Boolean
-        get() = armSeeded && refSeeded
+        get() = synchronized(stateLock) { armSeeded && refSeeded }
 
-    fun reset() {
+    fun reset() = synchronized(stateLock) {
         armSeeded = false
         refSeeded = false
         expectedArmArea = null
         expectedRefArea = null
         armLostFrames = 0
         refLostFrames = 0
+        pendingArmReacquireX = null
+        pendingArmReacquireY = null
         armThreshold.reset()
         refThreshold.reset()
         lighting.reset()
         kalman.reset(0.0)
     }
 
-    fun setKalmanParams(processNoise: Double, measurementNoise: Double) {
+    fun setKalmanParams(processNoise: Double, measurementNoise: Double) = synchronized(stateLock) {
         kalman.setParams(processNoise, measurementNoise)
+    }
+
+    /** Atomically auto-tunes, detects, measures, and seeds the arm marker under [stateLock]. */
+    fun detectAndSeedArm(gray: Mat, tapX: Float, tapY: Float): TapSeedResult = synchronized(stateLock) {
+        if (released) return TapSeedResult(tapX, tapY, null)
+        val tuned = autoTuneAreaFromTap(gray, tapX, tapY)
+        val det = detectAtPoint(gray, tapX, tapY)
+        val area = if (det != null && det.found) measureAreaAt(gray, det.x, det.y) else null
+        val x = if (det != null && det.found) det.x else tapX
+        val y = if (det != null && det.found) det.y else tapY
+        seedArm(x, y, area)
+        TapSeedResult(x, y, tuned)
+    }
+
+    /** Atomically auto-tunes, detects, measures, and seeds the reference marker under [stateLock]. */
+    fun detectAndSeedReference(gray: Mat, tapX: Float, tapY: Float): TapSeedResult = synchronized(stateLock) {
+        if (released) return TapSeedResult(tapX, tapY, null)
+        val tuned = autoTuneAreaFromTap(gray, tapX, tapY)
+        val det = detectAtPoint(gray, tapX, tapY)
+        val area = if (det != null && det.found) measureAreaAt(gray, det.x, det.y) else null
+        val x = if (det != null && det.found) det.x else tapX
+        val y = if (det != null && det.found) det.y else tapY
+        seedReference(x, y, area)
+        TapSeedResult(x, y, tuned)
+    }
+
+    /** Atomically re-measures and seeds both markers from stored/draft coordinates under [stateLock]. */
+    fun seedFromFrame(
+        gray: Mat,
+        armX: Float,
+        armY: Float,
+        refX: Float,
+        refY: Float,
+    ) = synchronized(stateLock) {
+        if (released) return
+        val armArea = measureAreaAt(gray, armX, armY)
+        val refArea = measureAreaAt(gray, refX, refY)
+        seedArm(armX, armY, armArea)
+        seedReference(refX, refY, refArea)
     }
 
     fun processFrame(
@@ -124,13 +212,66 @@ class MarkerTracker(
         blobAreaMin: Double,
         blobAreaMax: Double,
         timestampMs: Long,
-    ): TrackingResult {
-        val frameMean = Core.mean(gray).`val`[0]
+        refBlobAreaMin: Double = blobAreaMin,
+        refBlobAreaMax: Double = blobAreaMax,
+        excludeFromLightingMean: Rect? = null,
+    ): TrackingResult = synchronized(stateLock) {
+        if (released) {
+            return TrackingResult(
+                frameIndex = frameIndex,
+                timestampMs = timestampMs,
+                arm = MarkerDetection(false, 0f, 0f),
+                reference = MarkerDetection(false, 0f, 0f),
+                xRelPx = null,
+                yRelPx = null,
+                displacementMmRaw = null,
+                displacementMmFilt = null,
+                angleRad = null,
+                flags = TrackingFlags.BOTH_LOST,
+                imageWidth = gray.cols(),
+                imageHeight = gray.rows(),
+            )
+        }
+        val frameMean = meanExcludingRoi(gray, excludeFromLightingMean)
         // A sudden whole-frame brightness step: hold the sample, keep the gates tight, and
         // re-learn each marker's threshold instead of counting misses toward LOST.
         val lightingEvent = lighting.update(frameMean)
 
-        val armDet = if (armSeeded) {
+        val refDet = if (refSeeded) {
+            // The reference is fixed to the chamber: never open its gate or widen its ROI.
+            val refAllowed = MarkerTrackLogic.refAllowedJumpPx(
+                baseMaxJumpPx = config.refJumpMaxPx,
+                missFrames = refLostFrames,
+                searchMaxPx = config.refSearchMaxPx,
+            )
+            detectInRoi(
+                gray = gray,
+                centerX = refCenterX,
+                centerY = refCenterY,
+                blobAreaMin = refBlobAreaMin,
+                blobAreaMax = refBlobAreaMax,
+                expectedArea = expectedRefArea,
+                allowedJumpPx = refAllowed,
+                roiHalf = MarkerTrackLogic.roiHalfSize(
+                    missFrames = 0,
+                    expectedArea = expectedRefArea,
+                    jumpGatePx = refAllowed,
+                    config = config,
+                ),
+                threshold = refThreshold,
+                relearn = lightingEvent,
+            )
+        } else {
+            RoiDetectResult.idle()
+        }
+
+        // Exclude the fixed reference footprint when searching for the arm so an occluded arm
+        // can never lock onto the reference fiducial.
+        val excludeRefX = if (refSeeded) (if (refDet.found) refDet.x else refCenterX) else null
+        val excludeRefY = if (refSeeded) (if (refDet.found) refDet.y else refCenterY) else null
+        val excludeRefArea = if (refSeeded) (if (refDet.found) refDet.area else expectedRefArea) else null
+
+        val rawArmDet = if (armSeeded) {
             // Gates do not grow during a lighting event, even if the arm was already missing.
             val gateMisses = if (lightingEvent) 0 else armLostFrames
             detectInRoi(
@@ -154,37 +295,27 @@ class MarkerTracker(
                 ),
                 threshold = armThreshold,
                 relearn = lightingEvent,
+                excludeX = excludeRefX,
+                excludeY = excludeRefY,
+                excludeArea = excludeRefArea,
+                updateThreshold = false,
             )
         } else {
             RoiDetectResult.idle()
         }
 
-        val refDet = if (refSeeded) {
-            // The reference is fixed to the chamber: never open its gate or widen its ROI.
-            val refAllowed = MarkerTrackLogic.refAllowedJumpPx(
-                baseMaxJumpPx = config.refJumpMaxPx,
-                missFrames = refLostFrames,
-                searchMaxPx = config.refSearchMaxPx,
-            )
-            detectInRoi(
-                gray = gray,
-                centerX = refCenterX,
-                centerY = refCenterY,
-                blobAreaMin = blobAreaMin,
-                blobAreaMax = blobAreaMax,
-                expectedArea = expectedRefArea,
-                allowedJumpPx = refAllowed,
-                roiHalf = MarkerTrackLogic.roiHalfSize(
-                    missFrames = 0,
-                    expectedArea = expectedRefArea,
-                    jumpGatePx = refAllowed,
-                    config = config,
-                ),
-                threshold = refThreshold,
-                relearn = lightingEvent,
-            )
-        } else {
-            RoiDetectResult.idle()
+        val armDet = acceptArmDetection(
+            raw = rawArmDet,
+            excludeRefX = excludeRefX,
+            excludeRefY = excludeRefY,
+            excludeRefArea = excludeRefArea,
+        )
+        if (armDet.found) {
+            val blobMean = armDet.blobMean
+            val backgroundMean = armDet.backgroundMean
+            if (blobMean != null && backgroundMean != null) {
+                armThreshold.update(blobMean, backgroundMean, fast = armDet.fastLearn)
+            }
         }
 
         if (armDet.found) {
@@ -261,10 +392,10 @@ class MarkerTracker(
         if (armDet.found && refDet.found && flags == TrackingFlags.OK) {
             xRel = (arm.x - reference.x).toDouble()
             yRel = (arm.y - reference.y).toDouble()
-            if (mmPerPixel > 0.0) {
+            if (mmPerPixel.isFinite() && mmPerPixel > 0.0 && zeroXRelPx.isFinite() && signMultiplier.isFinite()) {
                 dispRaw = signMultiplier * (xRel - zeroXRelPx) * mmPerPixel
                 dispFilt = kalman.update(dispRaw)
-                if (armLengthMm > 0.0) {
+                if (armLengthMm.isFinite() && armLengthMm > 0.0) {
                     angle = atan2(dispRaw, armLengthMm)
                 }
             }
@@ -307,7 +438,8 @@ class MarkerTracker(
         tapY: Float,
         blobAreaMin: Double = 10.0,
         blobAreaMax: Double = 50_000.0,
-    ): MarkerDetection? {
+    ): MarkerDetection? = synchronized(stateLock) {
+        if (released) return null
         val half = MarkerTrackLogic.roiHalfSize(
             missFrames = 0,
             expectedArea = null,
@@ -317,16 +449,19 @@ class MarkerTracker(
         val roi = RoiMath.clampRoi(gray, tapX, tapY, half, half)
         if (roi.width <= 0 || roi.height <= 0) return null
         val sub = Mat(gray, roi)
-        val det = runBlobSearch(
-            roiGray = sub,
-            blobAreaMin = blobAreaMin,
-            blobAreaMax = blobAreaMax,
-            preferX = tapX - roi.x,
-            preferY = tapY - roi.y,
-            expectedArea = null,
-            allowedJumpPx = Float.MAX_VALUE,
-        )
-        sub.release()
+        val det = try {
+            runBlobSearch(
+                roiGray = sub,
+                blobAreaMin = blobAreaMin,
+                blobAreaMax = blobAreaMax,
+                preferX = tapX - roi.x,
+                preferY = tapY - roi.y,
+                expectedArea = null,
+                allowedJumpPx = Float.MAX_VALUE,
+            )
+        } finally {
+            sub.release()
+        }
         return if (det.found) {
             MarkerDetection(
                 found = true,
@@ -340,13 +475,15 @@ class MarkerTracker(
         }
     }
 
-    fun autoTuneAreaFromTap(gray: Mat, tapX: Float, tapY: Float): Pair<Double, Double>? {
+    fun autoTuneAreaFromTap(gray: Mat, tapX: Float, tapY: Float): Pair<Double, Double>? = synchronized(stateLock) {
+        if (released) return null
         val det = detectAtPoint(gray, tapX, tapY, 5.0, 100_000.0) ?: return null
         val area = det.area ?: measureAreaAt(gray, det.x, det.y) ?: return null
         return Pair(area * 0.5, area * 2.0)
     }
 
-    fun measureAreaAt(gray: Mat, x: Float, y: Float): Double? {
+    fun measureAreaAt(gray: Mat, x: Float, y: Float): Double? = synchronized(stateLock) {
+        if (released) return null
         val half = MarkerTrackLogic.roiHalfSize(
             missFrames = 0,
             expectedArea = null,
@@ -356,17 +493,84 @@ class MarkerTracker(
         val roi = RoiMath.clampRoi(gray, x, y, half, half)
         if (roi.width <= 0 || roi.height <= 0) return null
         val sub = Mat(gray, roi)
-        val det = runBlobSearch(
-            roiGray = sub,
-            blobAreaMin = 5.0,
-            blobAreaMax = 100_000.0,
-            preferX = x - roi.x,
-            preferY = y - roi.y,
-            expectedArea = null,
-            allowedJumpPx = Float.MAX_VALUE,
-        )
-        sub.release()
+        val det = try {
+            runBlobSearch(
+                roiGray = sub,
+                blobAreaMin = 5.0,
+                blobAreaMax = 100_000.0,
+                preferX = x - roi.x,
+                preferY = y - roi.y,
+                expectedArea = null,
+                allowedJumpPx = Float.MAX_VALUE,
+            )
+        } finally {
+            sub.release()
+        }
         return if (det.found) det.area else null
+    }
+
+    /**
+     * Validate a raw arm detection against the reference exclusion zone and guard wide
+     * reacquisition jumps after misses by requiring two consecutive consistent frames.
+     */
+    private fun acceptArmDetection(
+        raw: RoiDetectResult,
+        excludeRefX: Float?,
+        excludeRefY: Float?,
+        excludeRefArea: Double?,
+    ): RoiDetectResult {
+        if (!raw.found) {
+            pendingArmReacquireX = null
+            pendingArmReacquireY = null
+            return raw
+        }
+        if (excludeRefX != null && excludeRefY != null &&
+            MarkerTrackLogic.overlapsMarker(
+                candX = raw.x,
+                candY = raw.y,
+                candArea = raw.area,
+                refX = excludeRefX,
+                refY = excludeRefY,
+                refArea = excludeRefArea,
+            )
+        ) {
+            pendingArmReacquireX = null
+            pendingArmReacquireY = null
+            return raw.copy(
+                found = false,
+                x = armCenterX,
+                y = armCenterY,
+                area = 0.0,
+                matchScore = null,
+            )
+        }
+        if (armLostFrames > 0) {
+            val jumpFromLast = hypot(
+                (raw.x - armCenterX).toDouble(),
+                (raw.y - armCenterY).toDouble(),
+            )
+            if (jumpFromLast > config.armJumpMaxPx.toDouble()) {
+                val px = pendingArmReacquireX
+                val py = pendingArmReacquireY
+                val confirmed = px != null && py != null &&
+                    hypot((raw.x - px).toDouble(), (raw.y - py).toDouble()) <=
+                    config.armJumpMaxPx.toDouble()
+                if (!confirmed) {
+                    pendingArmReacquireX = raw.x
+                    pendingArmReacquireY = raw.y
+                    return raw.copy(
+                        found = false,
+                        x = armCenterX,
+                        y = armCenterY,
+                        area = 0.0,
+                        matchScore = null,
+                    )
+                }
+            }
+        }
+        pendingArmReacquireX = null
+        pendingArmReacquireY = null
+        return raw
     }
 
     /**
@@ -385,12 +589,18 @@ class MarkerTracker(
         roiHalf: Int,
         threshold: ContrastThreshold,
         relearn: Boolean,
+        excludeX: Float? = null,
+        excludeY: Float? = null,
+        excludeArea: Double? = null,
+        updateThreshold: Boolean = true,
     ): RoiDetectResult {
         val roi = RoiMath.clampRoi(gray, centerX, centerY, roiHalf, roiHalf)
         if (roi.width <= 4 || roi.height <= 4) {
             return RoiDetectResult.idle()
         }
         val sub = Mat(gray, roi)
+        val localExcludeX = excludeX?.let { it - roi.x }
+        val localExcludeY = excludeY?.let { it - roi.y }
         val search = { fixed: Double? ->
             runBlobSearch(
                 roiGray = sub,
@@ -401,6 +611,9 @@ class MarkerTracker(
                 expectedArea = expectedArea,
                 allowedJumpPx = allowedJumpPx,
                 fixedThreshold = fixed,
+                excludeX = localExcludeX,
+                excludeY = localExcludeY,
+                excludeArea = excludeArea,
             )
         }
         val learned = if (relearn) null else threshold.threshold
@@ -416,13 +629,13 @@ class MarkerTracker(
         sub.release()
         val blobMean = local.blobMean
         val backgroundMean = local.backgroundMean
-        if (local.found && blobMean != null && backgroundMean != null) {
+        if (updateThreshold && local.found && blobMean != null && backgroundMean != null) {
             threshold.update(blobMean, backgroundMean, fast = fastLearn)
         }
         return if (local.found) {
-            local.copy(x = roi.x + local.x, y = roi.y + local.y)
+            local.copy(x = roi.x + local.x, y = roi.y + local.y, fastLearn = fastLearn)
         } else {
-            local.copy(x = centerX, y = centerY)
+            local.copy(x = centerX, y = centerY, fastLearn = false)
         }
     }
 
@@ -440,6 +653,8 @@ class MarkerTracker(
         val blobMean: Double? = null,
         /** Mean luma of the ring around the accepted blob (null on a miss). */
         val backgroundMean: Double? = null,
+        /** Whether accepting this detection should fast-learn the contrast threshold. */
+        val fastLearn: Boolean = false,
     ) {
         companion object {
             fun idle() = RoiDetectResult(
@@ -468,7 +683,11 @@ class MarkerTracker(
         expectedArea: Double?,
         allowedJumpPx: Float,
         fixedThreshold: Double? = null,
-    ): RoiDetectResult {
+        excludeX: Float? = null,
+        excludeY: Float? = null,
+        excludeArea: Double? = null,
+    ): RoiDetectResult = synchronized(stateLock) {
+        if (released) return RoiDetectResult.idle()
         Imgproc.GaussianBlur(
             roiGray,
             blurred,
@@ -546,6 +765,18 @@ class MarkerTracker(
                         item.geometry.bboxBottom,
                         roiGray.cols(),
                         roiGray.rows(),
+                    )
+                ) {
+                    return@mapNotNull null
+                }
+                if (excludeX != null && excludeY != null &&
+                    MarkerTrackLogic.overlapsMarker(
+                        candX = item.geometry.cx,
+                        candY = item.geometry.cy,
+                        candArea = item.geometry.area,
+                        refX = excludeX,
+                        refY = excludeY,
+                        refArea = excludeArea,
                     )
                 ) {
                     return@mapNotNull null
@@ -683,7 +914,9 @@ class MarkerTracker(
         }
     }
 
-    fun release() {
+    fun release() = synchronized(stateLock) {
+        if (released) return
+        released = true
         binary.release()
         blurred.release()
         hierarchy.release()

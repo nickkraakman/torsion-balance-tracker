@@ -131,8 +131,25 @@ object ExperimentCsvFormat {
     }
 
     /**
+     * Event row emitted when the inter-frame capture interval indicates a capture stall or
+     * backgrounding gap relative to the observed frame period.
+     */
+    fun captureGapRow(
+        timestampMs: Long,
+        gapMs: Long,
+        expectedPeriodMs: Long,
+        openLedHold: Boolean,
+        frameIndex: Long,
+        ledOn: Boolean?,
+    ): String {
+        val note = "gap_ms=$gapMs expected_period_ms=$expectedPeriodMs open_led_hold=$openLedHold"
+        return eventRow(timestampMs, "CAPTURE_GAP", note, frameIndex, ledOn)
+    }
+
+    /**
      * Event row. [flags] is SYNC for a manual mark, LED_ON / LED_OFF for trigger edges,
-     * AE_UNLOCKED / AWB_UNLOCKED for a lock drop (see [lockDropRow]).
+     * AE_UNLOCKED / AWB_UNLOCKED for a lock drop (see [lockDropRow]), CAPTURE_GAP for a
+     * capture stall / backgrounding gap (see [captureGapRow]).
      * Extra columns (frame_index, led_on, then empty diagnostic / camera / lighting cells)
      * are appended so older parsers that stop at [note] still work.
      */

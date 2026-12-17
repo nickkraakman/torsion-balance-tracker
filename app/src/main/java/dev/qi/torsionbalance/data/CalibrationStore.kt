@@ -32,6 +32,8 @@ class CalibrationStore(private val context: Context) {
         val REF_SEED_Y = floatPreferencesKey(CalibrationPreferences.Keys.REF_SEED_Y)
         val BLOB_AREA_MIN = doublePreferencesKey(CalibrationPreferences.Keys.BLOB_AREA_MIN)
         val BLOB_AREA_MAX = doublePreferencesKey(CalibrationPreferences.Keys.BLOB_AREA_MAX)
+        val REF_BLOB_AREA_MIN = doublePreferencesKey(CalibrationPreferences.Keys.REF_BLOB_AREA_MIN)
+        val REF_BLOB_AREA_MAX = doublePreferencesKey(CalibrationPreferences.Keys.REF_BLOB_AREA_MAX)
         val CAMERA_LOCKED = booleanPreferencesKey(CalibrationPreferences.Keys.CAMERA_LOCKED)
         val EXPOSURE_TIME_NS = longPreferencesKey(CalibrationPreferences.Keys.EXPOSURE_TIME_NS)
         val ISO_SENSITIVITY = intPreferencesKey(CalibrationPreferences.Keys.ISO_SENSITIVITY)
@@ -79,6 +81,8 @@ class CalibrationStore(private val context: Context) {
                 CalibrationPreferences.Keys.REF_SEED_Y to prefs[Keys.REF_SEED_Y],
                 CalibrationPreferences.Keys.BLOB_AREA_MIN to prefs[Keys.BLOB_AREA_MIN],
                 CalibrationPreferences.Keys.BLOB_AREA_MAX to prefs[Keys.BLOB_AREA_MAX],
+                CalibrationPreferences.Keys.REF_BLOB_AREA_MIN to prefs[Keys.REF_BLOB_AREA_MIN],
+                CalibrationPreferences.Keys.REF_BLOB_AREA_MAX to prefs[Keys.REF_BLOB_AREA_MAX],
                 CalibrationPreferences.Keys.CAMERA_LOCKED to prefs[Keys.CAMERA_LOCKED],
                 CalibrationPreferences.Keys.EXPOSURE_TIME_NS to prefs[Keys.EXPOSURE_TIME_NS],
                 CalibrationPreferences.Keys.ISO_SENSITIVITY to prefs[Keys.ISO_SENSITIVITY],
@@ -112,6 +116,8 @@ class CalibrationStore(private val context: Context) {
         prefs[Keys.REF_SEED_Y] = encoded[CalibrationPreferences.Keys.REF_SEED_Y] as Float
         prefs[Keys.BLOB_AREA_MIN] = encoded[CalibrationPreferences.Keys.BLOB_AREA_MIN] as Double
         prefs[Keys.BLOB_AREA_MAX] = encoded[CalibrationPreferences.Keys.BLOB_AREA_MAX] as Double
+        prefs[Keys.REF_BLOB_AREA_MIN] = encoded[CalibrationPreferences.Keys.REF_BLOB_AREA_MIN] as Double
+        prefs[Keys.REF_BLOB_AREA_MAX] = encoded[CalibrationPreferences.Keys.REF_BLOB_AREA_MAX] as Double
         prefs[Keys.CAMERA_LOCKED] = encoded[CalibrationPreferences.Keys.CAMERA_LOCKED] as Boolean
         prefs[Keys.EXPOSURE_TIME_NS] = encoded[CalibrationPreferences.Keys.EXPOSURE_TIME_NS] as Long
         prefs[Keys.ISO_SENSITIVITY] = encoded[CalibrationPreferences.Keys.ISO_SENSITIVITY] as Int

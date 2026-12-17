@@ -221,4 +221,51 @@ class CalibrationPreferencesTest {
         assertEquals(-1.0, state.signMultiplier, 0.0)
         assertTrue(state.calibrationComplete)
     }
+
+    @Test
+    fun loadPrefs_sanitizesNonFiniteAndNegativeScaleAndArmLength() {
+        for (bad in listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, -1.5)) {
+            val state = CalibrationPreferences.stateFromMap(
+                mapOf(
+                    CalibrationPreferences.Keys.MM_PER_PIXEL to bad,
+                    CalibrationPreferences.Keys.ARM_LENGTH_MM to bad,
+                    CalibrationPreferences.Keys.ZERO_X_REL_PX to bad,
+                    CalibrationPreferences.Keys.SIGN_MULTIPLIER to Double.NaN,
+                ),
+            )
+            assertEquals("mmPerPixel for $bad", 0.0, state.mmPerPixel, 0.0)
+            assertEquals("armLengthMm for $bad", 0.0, state.armLengthMm, 0.0)
+            assertEquals("signMultiplier", 1.0, state.signMultiplier, 0.0)
+            if (!bad.isFinite()) {
+                assertEquals("zeroXRelPx for $bad", 0.0, state.zeroXRelPx, 0.0)
+            }
+        }
+    }
+
+    @Test
+    fun perMarkerBlobAreaLimits_roundTripIndependently_andLegacyPrefsDefaultBroadly() {
+        val original = CalibrationState(
+            blobAreaMin = 50.0,
+            blobAreaMax = 200.0,
+            refBlobAreaMin = 160.0,
+            refBlobAreaMax = 640.0,
+        )
+        val roundTripped = CalibrationPreferences.stateFromMap(CalibrationPreferences.toMap(original))
+        assertEquals(50.0, roundTripped.blobAreaMin, 0.0)
+        assertEquals(200.0, roundTripped.blobAreaMax, 0.0)
+        assertEquals(160.0, roundTripped.refBlobAreaMin, 0.0)
+        assertEquals(640.0, roundTripped.refBlobAreaMax, 0.0)
+
+        // Legacy prefs with only arm blob_area_min/max must not restrict the reference dot.
+        val legacy = CalibrationPreferences.stateFromMap(
+            mapOf(
+                CalibrationPreferences.Keys.BLOB_AREA_MIN to 50.0,
+                CalibrationPreferences.Keys.BLOB_AREA_MAX to 200.0,
+            ),
+        )
+        assertEquals(50.0, legacy.blobAreaMin, 0.0)
+        assertEquals(200.0, legacy.blobAreaMax, 0.0)
+        assertEquals(20.0, legacy.refBlobAreaMin, 0.0)
+        assertEquals(8000.0, legacy.refBlobAreaMax, 0.0)
+    }
 }

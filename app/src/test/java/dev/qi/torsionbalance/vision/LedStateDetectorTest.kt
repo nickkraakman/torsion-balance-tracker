@@ -85,4 +85,53 @@ class LedStateDetectorTest {
         val off = d.process(75.0)
         assertEquals(LedEdge.OFF, off.edge)
     }
+
+    /**
+     * Regression for Item 22 (M12), ported from AstraCompareTest.m12_sceneStepLooksLikeLed:
+     * A whole-scene brightness step from 70 to 125 (where the nearby background rises together
+     * with the LED ROI) must not trigger LED_ON or stay stuck ON for 300 frames.
+     */
+    @Test
+    fun m12SceneStep_baseline70To125_doesNotTriggerLedWhenBackgroundMovesTogether() {
+        val d = LedStateDetector()
+        repeat(60) {
+            val obs = d.process(mean = 70.0, backgroundMean = 70.0)
+            assertFalse(obs.ledOn)
+            assertEquals(LedEdge.NONE, obs.edge)
+        }
+        val stepFrames = (0 until 300).map { d.process(mean = 125.0, backgroundMean = 125.0) }
+        assertTrue("Whole-scene step must not produce LED_ON", stepFrames.none { it.ledOn })
+        assertTrue("Whole-scene step must not emit any LED edge", stepFrames.all { it.edge == LedEdge.NONE })
+        assertEquals(125.0, stepFrames.last().baseline, 1e-6)
+        assertEquals(0.0, stepFrames.last().delta, 1e-6)
+
+        val darkFrames = (0 until 5).map { d.process(mean = 70.0, backgroundMean = 70.0) }
+        assertTrue(darkFrames.none { it.ledOn })
+        assertTrue(darkFrames.all { it.edge == LedEdge.NONE })
+    }
+
+    @Test
+    fun differentialSignal_detectsGenuineLedOnOffEvenAcrossSceneBrightnessStep() {
+        val d = LedStateDetector(onThreshold = 40.0)
+        // Dark housing slightly brighter than background (+5 luma).
+        repeat(30) { d.process(mean = 75.0, backgroundMean = 70.0) }
+
+        // Genuine LED turns ON inside ROI (+80 above background); background stays 70.
+        val on = d.process(mean = 155.0, backgroundMean = 70.0)
+        assertTrue(on.ledOn)
+        assertEquals(LedEdge.ON, on.edge)
+        assertEquals(80.0, on.delta, 1.0)
+
+        // Whole scene brightens +55 while LED remains ON -> stays ON without spurious edge.
+        repeat(20) {
+            val held = d.process(mean = 210.0, backgroundMean = 125.0)
+            assertTrue(held.ledOn)
+            assertEquals(LedEdge.NONE, held.edge)
+        }
+
+        // LED turns OFF while room light is still bright -> cleanly detects OFF.
+        val off = d.process(mean = 130.0, backgroundMean = 125.0)
+        assertFalse(off.ledOn)
+        assertEquals(LedEdge.OFF, off.edge)
+    }
 }

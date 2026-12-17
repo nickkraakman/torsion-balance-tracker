@@ -43,6 +43,7 @@ import dev.qi.torsionbalance.CalibrationStep
 import dev.qi.torsionbalance.MainViewModel
 import dev.qi.torsionbalance.Point2D
 import dev.qi.torsionbalance.SignSource
+import dev.qi.torsionbalance.data.CalibrationValidation
 import dev.qi.torsionbalance.data.ExperimentCsvFormat
 
 @Composable
@@ -201,7 +202,7 @@ fun MainScreen(
                     isCalibrated = calibration.calibrationComplete ||
                         (appMode == AppMode.CALIBRATE &&
                             calStep == CalibrationStep.SET_ZERO &&
-                            calibration.mmPerPixel > 0),
+                            CalibrationValidation.isValidScaleMmPerPixel(calibration.mmPerPixel)),
                     showUncalibratedHint = appMode == AppMode.LIVE,
                     maxDeflectionMm = maxDeflection,
                 )
@@ -277,11 +278,18 @@ fun MainScreen(
             }
 
             if (appMode == AppMode.CALIBRATE && calStep == CalibrationStep.SET_SCALE_FIRST_POINT) {
+                val scaleInputValid = CalibrationValidation.parsePositiveFiniteMm(scaleMmInput) != null
                 OutlinedTextField(
                     value = scaleMmInput,
                     onValueChange = {
                         scaleMmInput = it
-                        it.toDoubleOrNull()?.let { mm -> viewModel.updateScaleKnownMm(mm) }
+                        viewModel.updateScaleKnownMmInput(it)
+                    },
+                    isError = !scaleInputValid,
+                    supportingText = if (!scaleInputValid) {
+                        { Text("Enter a positive number in mm") }
+                    } else {
+                        null
                     },
                     label = { Text("Known distance (mm)") },
                     modifier = Modifier
@@ -298,6 +306,7 @@ fun MainScreen(
             appMode = appMode,
             calStep = calStep,
             isRecording = appMode == AppMode.RECORDING,
+            cameraPermissionGranted = cameraPermissionGranted,
             onSetZero = { viewModel.setZeroFromLive() },
             onRecord = { showRecordDialog = true },
             onStop = { viewModel.stopRecording() },
@@ -366,6 +375,7 @@ private fun ControlBar(
     appMode: AppMode,
     calStep: CalibrationStep,
     isRecording: Boolean,
+    cameraPermissionGranted: Boolean,
     onSetZero: () -> Unit,
     onRecord: () -> Unit,
     onStop: () -> Unit,
@@ -413,7 +423,7 @@ private fun ControlBar(
                     if (isRecording) {
                         Button(onClick = onStop) { Text("Stop") }
                     } else {
-                        Button(onClick = onRecord) { Text("Record") }
+                        Button(onClick = onRecord, enabled = cameraPermissionGranted) { Text("Record") }
                     }
                     OutlinedButton(onClick = onMark, enabled = isRecording) { Text("MARK") }
                     OutlinedButton(onClick = onCalibrate) { Text("Calibrate") }

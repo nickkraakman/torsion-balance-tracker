@@ -307,4 +307,19 @@ class MarkerTrackLogicTest {
             ),
         )
     }
+
+    @Test
+    fun overlapsMarker_rejectsSameOrOverlappingBlobs_allowsDistinctMarkers() {
+        val areaR8 = PI * 8.0 * 8.0 // r = 8 -> sum radii + 4 margin = 20 px
+        assertEquals(20.0, MarkerTrackLogic.markerExclusionRadiusPx(areaR8, areaR8), 0.1)
+        assertTrue(MarkerTrackLogic.overlapsMarker(200f, 200f, areaR8, 200f, 200f, areaR8))
+        assertTrue(MarkerTrackLogic.overlapsMarker(203f, 201f, areaR8, 200f, 200f, areaR8))
+        assertTrue(MarkerTrackLogic.overlapsMarker(219f, 200f, areaR8, 200f, 200f, areaR8))
+        assertFalse(MarkerTrackLogic.overlapsMarker(225f, 200f, areaR8, 200f, 200f, areaR8))
+        assertFalse(MarkerTrackLogic.overlapsMarker(240f, 200f, areaR8, 200f, 200f, areaR8))
+
+        // Unknown ref area still enforces at least min separation + candidate radius.
+        assertTrue(MarkerTrackLogic.overlapsMarker(205f, 200f, areaR8, 200f, 200f, null))
+        assertFalse(MarkerTrackLogic.overlapsMarker(225f, 200f, areaR8, 200f, 200f, null))
+    }
 }

@@ -103,4 +103,75 @@ class LightingStepDetectorTest {
         assertFalse(d.update(40.0))
         assertEquals(40.0, d.baseline!!, 1e-9)
     }
+
+    /**
+     * Regression for Item 21 (M2 / M11), ported from ReviewChecksTest.m2_flicker:
+     * Under persistent alternating flicker larger than the lighting-step threshold,
+     * the old detector held 3000/3000 frames (re-triggering immediately after every 150-frame
+     * timeout). Re-baselining on the recent average with flicker floor and cooldown caps the
+     * hold at maxEventFrames so tracking resumes instead of holding indefinitely.
+     */
+    @Test
+    fun m2Flicker_aboveThreshold_doesNotHoldIndefinitely() {
+        val cases = listOf(
+            Triple(40.0, 4.5, LightingStepDetector.DEFAULT_MAX_EVENT_FRAMES),
+            Triple(70.0, 2.0, 0),
+            Triple(100.0, 7.0, LightingStepDetector.DEFAULT_MAX_EVENT_FRAMES),
+        )
+        for ((base, amp, expectedMaxHeld) in cases) {
+            val d = LightingStepDetector()
+            repeat(100) { d.update(base) }
+            var held = 0
+            for (i in 0 until 3000) {
+                if (d.update(base + if (i % 2 == 0) -amp else amp)) held++
+            }
+            assertTrue(
+                "base=$base amp=+-$amp held=$held/3000 (expected <= $expectedMaxHeld)",
+                held <= expectedMaxHeld,
+            )
+            assertFalse("Detector must not remain stuck inEvent for base=$base amp=+-$amp", d.inEvent)
+            assertEquals("Baseline should settle near midpoint", base, d.baseline!!, amp * 0.15)
+        }
+    }
+
+    /** Astra M11 case: baseline 100, then alternating 80 and 100 luma for 600 frames. */
+    @Test
+    fun m11Alternating80And100_capsAtMaxEventFramesAndRebaselinesToMidpoint() {
+        val d = LightingStepDetector()
+        repeat(100) { d.update(100.0) }
+        var held = 0
+        for (i in 0 until 600) {
+            val mean = if (i % 2 == 0) 80.0 else 100.0
+            if (d.update(mean)) held++
+        }
+        assertEquals(LightingStepDetector.DEFAULT_MAX_EVENT_FRAMES, held)
+        assertFalse(d.inEvent)
+        assertEquals(90.0, d.baseline!!, 1.5)
+    }
+
+    @Test
+    fun afterFlickerTimeout_realLargeStepStillFiresAfterCooldown_andSteadyLightRestoresSensitivity() {
+        val d = LightingStepDetector()
+        repeat(100) { d.update(40.0) }
+        // Trigger and time out on 40 +- 4.5 flicker.
+        for (i in 0 until LightingStepDetector.DEFAULT_MAX_EVENT_FRAMES) {
+            assertTrue(d.update(40.0 + if (i % 2 == 0) -4.5 else 4.5))
+        }
+        assertFalse(d.inEvent)
+        assertEquals(40.0, d.baseline!!, 1e-6)
+
+        // During cooldown, even a sudden step does not immediately re-trigger.
+        repeat(LightingStepDetector.DEFAULT_TIMEOUT_COOLDOWN_FRAMES) { i ->
+            assertFalse(d.update(40.0 + if (i % 2 == 0) -4.5 else 4.5))
+        }
+
+        // After cooldown, a genuine large room-light step (40 -> 100) still fires!
+        assertTrue("Large real lighting step must still fire after flicker cooldown", d.update(100.0))
+        repeat(LightingStepDetector.DEFAULT_SETTLE_FRAMES) { d.update(100.0) }
+        assertFalse(d.inEvent)
+        assertEquals(100.0, d.baseline!!, 1e-6)
+
+        // Settling restores normal sensitivity: a 7-luma step (> 6% of 100) fires again.
+        assertTrue(d.update(107.0))
+    }
 }
