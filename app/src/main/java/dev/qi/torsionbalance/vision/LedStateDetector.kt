@@ -19,6 +19,7 @@ class LedStateDetector(
 ) {
     private var baseline = Double.NaN
     private var ledOn = false
+    private var usingBackground: Boolean? = null
 
     val currentBaseline: Double
         get() = baseline
@@ -29,51 +30,72 @@ class LedStateDetector(
     fun reset() {
         baseline = Double.NaN
         ledOn = false
+        usingBackground = null
     }
 
-    fun process(mean: Double): LedObservation {
+    /**
+     * Classify one frame from the LED ROI mean luma and an optional nearby-background mean.
+     *
+     * When [backgroundMean] is supplied (finite), classification operates on the differential
+     * contrast `mean - backgroundMean` so whole-scene brightness steps (room light, AE jump,
+     * screen dimming) cancel out instead of falsely triggering [LedEdge.ON]. The returned
+     * [LedObservation.baseline] is expressed back in ROI-luma units (`backgroundMean + baseline`)
+     * so `mean - obs.baseline == obs.delta` holds in both modes.
+     */
+    fun process(mean: Double, backgroundMean: Double? = null): LedObservation {
+        val bg = backgroundMean?.takeIf { it.isFinite() }
+        val hasBg = bg != null
+        if (usingBackground != null && usingBackground != hasBg) {
+            baseline = Double.NaN
+            ledOn = false
+        }
+        usingBackground = hasBg
+
+        val signal = if (bg != null) mean - bg else mean
         if (baseline.isNaN()) {
-            baseline = mean
+            baseline = signal
             ledOn = false
             return LedObservation(
                 mean = mean,
-                baseline = baseline,
+                baseline = if (bg != null) bg + baseline else baseline,
                 delta = 0.0,
                 ledOn = false,
                 edge = LedEdge.NONE,
+                backgroundMean = bg,
             )
         }
 
-        var delta = mean - baseline
+        var delta = signal - baseline
         var edge = LedEdge.NONE
 
         if (ledOn) {
             if (delta < offThreshold()) {
                 ledOn = false
                 edge = LedEdge.OFF
-                baseline = alpha * mean + (1 - alpha) * baseline
-                delta = mean - baseline
+                baseline = alpha * signal + (1 - alpha) * baseline
+                delta = signal - baseline
             }
         } else {
-            if (mean < baseline - onThreshold) {
+            if (signal < baseline - onThreshold) {
                 // Started (or drifted) with a bright baseline; snap to the dark frame.
-                baseline = mean
+                baseline = signal
                 delta = 0.0
             } else if (delta > onThreshold) {
                 ledOn = true
                 edge = LedEdge.ON
             } else {
-                baseline = alpha * mean + (1 - alpha) * baseline
-                delta = mean - baseline
+                baseline = alpha * signal + (1 - alpha) * baseline
+                delta = signal - baseline
             }
         }
 
         return LedObservation(
             mean = mean,
-            baseline = baseline,
+            baseline = if (bg != null) bg + baseline else baseline,
             delta = delta,
             ledOn = ledOn,
             edge = edge,
+            backgroundMean = bg,
         )
     }
 
@@ -99,4 +121,5 @@ data class LedObservation(
     val delta: Double,
     val ledOn: Boolean,
     val edge: LedEdge,
+    val backgroundMean: Double? = null,
 )

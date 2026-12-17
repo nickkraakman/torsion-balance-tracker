@@ -32,6 +32,36 @@ class MarkerTracker(
         /** Gap (px) between the blob edge and the background ring, to skip blurred edge pixels. */
         private const val BG_RING_GAP = 2
         private const val BG_RING_MIN_WIDTH = 4
+
+        /**
+         * Mean luma of [gray] excluding [excludeRoi] (e.g. the trigger LED region) so LED
+         * transitions cannot perturb whole-frame lighting-step detection.
+         */
+        internal fun meanExcludingRoi(gray: Mat, excludeRoi: Rect?): Double {
+            val cols = gray.cols()
+            val rows = gray.rows()
+            val totalPixels = cols.toLong() * rows.toLong()
+            if (totalPixels <= 0L) return 0.0
+            if (excludeRoi == null || excludeRoi.width <= 0 || excludeRoi.height <= 0) {
+                return Core.mean(gray).`val`[0]
+            }
+            val x0 = excludeRoi.x.coerceIn(0, cols)
+            val y0 = excludeRoi.y.coerceIn(0, rows)
+            val x1 = (excludeRoi.x + excludeRoi.width).coerceIn(x0, cols)
+            val y1 = (excludeRoi.y + excludeRoi.height).coerceIn(y0, rows)
+            val excludedPixels = (x1 - x0).toLong() * (y1 - y0).toLong()
+            if (excludedPixels <= 0L || excludedPixels >= totalPixels) {
+                return Core.mean(gray).`val`[0]
+            }
+            val totalSum = Core.sumElems(gray).`val`[0]
+            val roiSub = gray.submat(Rect(x0, y0, x1 - x0, y1 - y0))
+            val roiSum = try {
+                Core.sumElems(roiSub).`val`[0]
+            } finally {
+                roiSub.release()
+            }
+            return (totalSum - roiSum) / (totalPixels - excludedPixels).toDouble()
+        }
     }
 
     private val armThreshold = ContrastThreshold(config.threshold)
@@ -184,6 +214,7 @@ class MarkerTracker(
         timestampMs: Long,
         refBlobAreaMin: Double = blobAreaMin,
         refBlobAreaMax: Double = blobAreaMax,
+        excludeFromLightingMean: Rect? = null,
     ): TrackingResult = synchronized(stateLock) {
         if (released) {
             return TrackingResult(
@@ -201,7 +232,7 @@ class MarkerTracker(
                 imageHeight = gray.rows(),
             )
         }
-        val frameMean = Core.mean(gray).`val`[0]
+        val frameMean = meanExcludingRoi(gray, excludeFromLightingMean)
         // A sudden whole-frame brightness step: hold the sample, keep the gates tight, and
         // re-learn each marker's threshold instead of counting misses toward LOST.
         val lightingEvent = lighting.update(frameMean)

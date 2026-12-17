@@ -277,7 +277,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val mode = if (activeSession != null) AppMode.RECORDING else _appMode.value
         val flashRoiX = session?.flashRoiX ?: cal.flashRoiX
         val flashRoiY = session?.flashRoiY ?: cal.flashRoiY
-        val ledObs = processLedRoi(gray, flashRoiX, flashRoiY)
+        val ledRoi = if (flashRoiX >= 0) {
+            RoiMath.clampRoi(
+                gray,
+                flashRoiX.toFloat(),
+                flashRoiY.toFloat(),
+                FlashDetector.ROI_HALF,
+                FlashDetector.ROI_HALF,
+            ).takeIf { it.width > 0 && it.height > 0 }
+        } else {
+            null
+        }
+        val ledObs = processLedRoi(gray, ledRoi)
 
         if (!shouldTrack(cal, mode)) {
             gray.release()
@@ -299,6 +310,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             timestampMs = 0L,
             refBlobAreaMin = session?.refBlobAreaMin ?: cal.refBlobAreaMin,
             refBlobAreaMax = session?.refBlobAreaMax ?: cal.refBlobAreaMax,
+            excludeFromLightingMean = ledRoi,
         )
 
         gray.release()
@@ -353,19 +365,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         handleCalibrationFrame(publishedResult)
     }
 
-    private fun processLedRoi(gray: Mat, flashRoiX: Int, flashRoiY: Int): LedObservation? {
-        if (flashRoiX < 0) {
+    private fun processLedRoi(gray: Mat, roi: Rect?): LedObservation? {
+        if (roi == null) {
             ledOnSinceElapsedMs = null
             _ledMonitor.value = LedMonitorState()
             return null
         }
-        val roi = RoiMath.clampRoi(
-            gray,
-            flashRoiX.toFloat(),
-            flashRoiY.toFloat(),
-            FlashDetector.ROI_HALF,
-            FlashDetector.ROI_HALF,
-        )
         val obs = flashDetector.processFrame(gray, roi)
         val nowElapsed = SystemClock.elapsedRealtime()
         if (obs.ledOn) {
