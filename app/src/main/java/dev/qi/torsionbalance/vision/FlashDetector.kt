@@ -10,18 +10,21 @@ import org.opencv.core.Rect
 class FlashDetector(
     threshold: Double = LedStateDetector.DEFAULT_ON_THRESHOLD,
 ) {
+    private val lock = Any()
     private val detector = LedStateDetector(onThreshold = threshold)
 
     var threshold: Double
-        get() = detector.onThreshold
+        get() = synchronized(lock) { detector.onThreshold }
         set(value) {
-            detector.onThreshold = value
+            synchronized(lock) {
+                detector.onThreshold = value
+            }
         }
 
-    fun reset() = detector.reset()
+    fun reset() = synchronized(lock) { detector.reset() }
 
-    fun processFrame(gray: Mat, roi: Rect): LedObservation {
-        return detector.process(measureMean(gray, roi))
+    fun processFrame(gray: Mat, roi: Rect): LedObservation = synchronized(lock) {
+        detector.process(measureMean(gray, roi))
     }
 
     companion object {

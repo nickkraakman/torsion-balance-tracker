@@ -112,6 +112,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastGray: Mat? = null
 
     @Volatile
+    private var cleared = false
+
+    @Volatile
     private var trackerRestoredFromStore = false
 
     private val calibrationTransaction = CalibrationTransaction()
@@ -212,7 +215,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onFrame(image: ImageProxy) {
         val captureNs = image.imageInfo.timestamp
-        if (!ensureOpenCv()) {
+        if (cleared || !ensureOpenCv()) {
             image.close()
             return
         }
@@ -225,6 +228,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lastFrameHeight = gray.rows()
 
         synchronized(grayLock) {
+            if (cleared) {
+                gray.release()
+                return
+            }
             lastGray?.release()
             lastGray = gray.clone()
         }
@@ -537,21 +544,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _statusMessage.value = "Tap the reference fiducial on the chamber frame"
             return
         }
-        val tuned = tracker.autoTuneAreaFromTap(gray, tapX, tapY)
-        val det = tracker.detectAtPoint(gray, tapX, tapY) ?: MarkerDetection(false, tapX, tapY)
-        val area = if (det.found) tracker.measureAreaAt(gray, det.x, det.y) else null
-        gray.release()
-        if (det.found) {
-            tracker.seedArm(det.x, det.y, area)
-        } else {
-            tracker.seedArm(tapX, tapY)
+        val seeded = withContext(Dispatchers.Default) {
+            try {
+                tracker.detectAndSeedArm(gray, tapX, tapY)
+            } finally {
+                gray.release()
+            }
         }
         updateCalibrationField {
             it.copy(
-                armSeedX = if (det.found) det.x else tapX,
-                armSeedY = if (det.found) det.y else tapY,
-                blobAreaMin = tuned?.first ?: it.blobAreaMin,
-                blobAreaMax = tuned?.second ?: it.blobAreaMax,
+                armSeedX = seeded.x,
+                armSeedY = seeded.y,
+                blobAreaMin = seeded.tunedBounds?.first ?: it.blobAreaMin,
+                blobAreaMax = seeded.tunedBounds?.second ?: it.blobAreaMax,
             )
         }
         _calibrationStep.value = CalibrationStep.TAP_REFERENCE
@@ -560,23 +565,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun handleTapReference(tapX: Float, tapY: Float) {
         val gray = borrowGrayClone()
-        val tunedRef = gray?.let { tracker.autoTuneAreaFromTap(it, tapX, tapY) }
-        val det = gray?.let { tracker.detectAtPoint(it, tapX, tapY) }
-        val area = if (det != null && det.found) {
-            tracker.measureAreaAt(gray, det.x, det.y)
+        val seeded = if (gray != null) {
+            withContext(Dispatchers.Default) {
+                try {
+                    tracker.detectAndSeedReference(gray, tapX, tapY)
+                } finally {
+                    gray.release()
+                }
+            }
         } else {
-            null
+            tracker.seedReference(tapX, tapY)
+            MarkerTracker.TapSeedResult(tapX, tapY, null)
         }
-        gray?.release()
-        val x = det?.x ?: tapX
-        val y = det?.y ?: tapY
-        tracker.seedReference(x, y, area)
         updateCalibrationField {
             it.copy(
-                refSeedX = x,
-                refSeedY = y,
-                refBlobAreaMin = tunedRef?.first ?: it.refBlobAreaMin,
-                refBlobAreaMax = tunedRef?.second ?: it.refBlobAreaMax,
+                refSeedX = seeded.x,
+                refSeedY = seeded.y,
+                refBlobAreaMin = seeded.tunedBounds?.first ?: it.refBlobAreaMin,
+                refBlobAreaMax = seeded.tunedBounds?.second ?: it.refBlobAreaMax,
             )
         }
         _calibrationStep.value = CalibrationStep.SET_SCALE_FIRST_POINT
@@ -664,8 +670,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun retuneBlobAreasAfterLock() {
         val cal = _calibration.value
         val gray = borrowGrayClone() ?: return
-        val tunedArm = tracker.autoTuneAreaFromTap(gray, cal.armSeedX, cal.armSeedY)
-        val tunedRef = tracker.autoTuneAreaFromTap(gray, cal.refSeedX, cal.refSeedY)
+        val (tunedArm, tunedRef) = withContext(Dispatchers.Default) {
+            try {
+                val arm = tracker.autoTuneAreaFromTap(gray, cal.armSeedX, cal.armSeedY)
+                val ref = tracker.autoTuneAreaFromTap(gray, cal.refSeedX, cal.refSeedY)
+                tracker.seedFromFrame(gray, cal.armSeedX, cal.armSeedY, cal.refSeedX, cal.refSeedY)
+                arm to ref
+            } finally {
+                gray.release()
+            }
+        }
         if (tunedArm != null || tunedRef != null) {
             updateCalibrationField {
                 it.copy(
@@ -676,23 +690,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
-        seedTrackerFromCalibration(_calibration.value, gray)
-        gray.release()
     }
 
     private fun seedTrackerFromCalibration(cal: CalibrationState, gray: Mat) {
-        val armArea = tracker.measureAreaAt(gray, cal.armSeedX, cal.armSeedY)
-        val refArea = tracker.measureAreaAt(gray, cal.refSeedX, cal.refSeedY)
-        if (armArea != null) {
-            tracker.seedArm(cal.armSeedX, cal.armSeedY, armArea)
-        } else {
-            tracker.seedArm(cal.armSeedX, cal.armSeedY)
-        }
-        if (refArea != null) {
-            tracker.seedReference(cal.refSeedX, cal.refSeedY, refArea)
-        } else {
-            tracker.seedReference(cal.refSeedX, cal.refSeedY)
-        }
+        tracker.seedFromFrame(gray, cal.armSeedX, cal.armSeedY, cal.refSeedX, cal.refSeedY)
     }
 
     private fun maybeRestoreTrackerFromStore(cal: CalibrationState, mode: AppMode, gray: Mat) {
@@ -1097,6 +1098,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun borrowGrayClone(): Mat? = synchronized(grayLock) {
+        if (cleared) return null
         lastGray?.clone()
     }
 
@@ -1137,6 +1139,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        cleared = true
+        // Shut down camera & analysis executor first so in-flight frames finish before teardown.
         cameraController.shutdown()
         recordingLifecycle.onCleared()
         tracker.release()
