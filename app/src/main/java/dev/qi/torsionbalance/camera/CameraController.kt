@@ -31,7 +31,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -54,7 +53,9 @@ class CameraController(
     private var frameCallback: ((ImageProxy) -> Unit)? = null
     private var boundPreviewView: PreviewView? = null
 
-    private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val analysisLifecycle = CameraAnalysisLifecycle()
+    private val analysisExecutor: ExecutorService
+        get() = analysisLifecycle.executor
     private val mainExecutor = ContextCompat.getMainExecutor(context)
 
     var isLocked: Boolean = false
@@ -155,6 +156,7 @@ class CameraController(
         onFrame: (ImageProxy) -> Unit,
     ) {
         sessionMutex.withLock {
+            if (!analysisLifecycle.onBind(lifecycleOwner)) return@withLock
             previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
             boundLifecycleOwner = lifecycleOwner
             boundPreviewView = previewView
@@ -443,9 +445,33 @@ class CameraController(
         fun <T : Any> set(key: CaptureRequest.Key<T>, value: T)
     }
 
+    /**
+     * Detaches the Activity's camera bindings without shutting down [analysisExecutor].
+     * Call from `Activity.onDestroy()` so configuration changes can rebind on the surviving
+     * ViewModel without throwing `RejectedExecutionException`.
+     */
+    fun unbind(lifecycleOwner: LifecycleOwner? = null) {
+        analysisLifecycle.onActivityDestroy(lifecycleOwner) {
+            boundLifecycleOwner = null
+            boundPreviewView = null
+            camera = null
+            cameraProvider?.unbindAll()
+        }
+    }
+
+    /**
+     * Permanently unbinds the camera, shuts down [analysisExecutor], and waits for any
+     * in-flight analysis frame to complete. Call only from `ViewModel.onCleared()`.
+     */
     fun shutdown() {
-        cameraProvider?.unbindAll()
-        analysisExecutor.shutdown()
+        analysisLifecycle.onViewModelCleared(
+            unbindCamera = {
+                boundLifecycleOwner = null
+                boundPreviewView = null
+                camera = null
+                cameraProvider?.unbindAll()
+            },
+        )
     }
 
     private suspend fun obtainProvider(): ProcessCameraProvider = suspendCoroutine { cont ->

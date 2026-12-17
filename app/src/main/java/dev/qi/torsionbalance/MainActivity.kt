@@ -96,7 +96,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        viewModel.cameraController.shutdown()
+        viewModel.cameraController.unbind(this)
         super.onDestroy()
     }
 }
