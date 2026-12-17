@@ -162,6 +162,7 @@ class ExperimentRecorder(
                                     lastCaptureTimestampMs,
                                 ),
                                 existing = "record_stop",
+                                uncertainCaptureGap = triggerAccumulator.isOpenHoldUncertain(),
                             )
                             writer?.write(
                                 ExperimentCsvFormat.eventRow(
@@ -216,7 +217,7 @@ class ExperimentRecorder(
         try {
             val summary = summaryForNotes
             val csv = csvForNotes
-            if (summary != null && csv != null && summary.edges.any { it.suspiciousLongHold }) {
+            if (summary != null && csv != null && summary.edges.any { it.needsAnnotation }) {
                 try {
                     rewriteCsvWithSuspiciousNotesAtomically(csv, summary.edges)
                 } catch (_: Exception) {
@@ -263,7 +264,7 @@ class ExperimentRecorder(
         processedFrameIndex++
         lastCaptureTimestampMs = timestampMs
         lastLedOn = ledOn
-        triggerAccumulator.onFrame(
+        val gap = triggerAccumulator.onFrame(
             timestampMs = timestampMs,
             frameIndex = frameIndex,
             captureNs = captureNs,
@@ -274,12 +275,27 @@ class ExperimentRecorder(
         )
 
         var forceFlush = false
+        if (gap != null) {
+            w.write(
+                ExperimentCsvFormat.captureGapRow(
+                    timestampMs = timestampMs,
+                    gapMs = gap.gapMs,
+                    expectedPeriodMs = gap.expectedPeriodMs,
+                    openLedHold = hadOpenHold,
+                    frameIndex = frameIndex,
+                    ledOn = ledOn,
+                ),
+            )
+            w.newLine()
+            forceFlush = true
+        }
         if (ledLogging && ledObs != null) {
             val isFirstRecordedFrame = frameIndex == 0L
             val emitOn = ledObs.edge == LedEdge.ON || (isFirstRecordedFrame && ledObs.ledOn)
             if (emitOn) {
                 val note = TriggerSummaryFormat.edgeNote(
-                    triggerAccumulator.isEdgeSuspicious(frameIndex, on = true),
+                    suspiciousLongHold = triggerAccumulator.isEdgeSuspicious(frameIndex, on = true),
+                    uncertainCaptureGap = triggerAccumulator.isEdgeUncertain(frameIndex, on = true),
                 )
                 w.write(ExperimentCsvFormat.eventRow(timestampMs, "LED_ON", note, frameIndex, true))
                 w.newLine()
@@ -287,7 +303,8 @@ class ExperimentRecorder(
             // Skip unmatched OFF (e.g. OFF transition on frame 0 with no open hold).
             if (ledObs.edge == LedEdge.OFF && hadOpenHold) {
                 val note = TriggerSummaryFormat.edgeNote(
-                    triggerAccumulator.isEdgeSuspicious(frameIndex, on = false),
+                    suspiciousLongHold = triggerAccumulator.isEdgeSuspicious(frameIndex, on = false),
+                    uncertainCaptureGap = triggerAccumulator.isEdgeUncertain(frameIndex, on = false),
                 )
                 w.write(ExperimentCsvFormat.eventRow(timestampMs, "LED_OFF", note, frameIndex, false))
                 w.newLine()
@@ -605,8 +622,8 @@ internal fun rewriteCsvWithSuspiciousNotesAtomically(
     edges: List<LedEdgeRecord>,
     lineWriterHook: ((lineIndex: Long, line: String) -> Unit)? = null,
 ): Boolean {
-    val suspicious = TriggerSummaryFormat.suspiciousEdgeIndex(edges)
-    if (suspicious.isEmpty()) return false
+    val annotations = TriggerSummaryFormat.edgeAnnotations(edges)
+    if (annotations.isEmpty()) return false
     val parent = csv.parentFile ?: File(".")
     val temp = File.createTempFile(".${csv.nameWithoutExtension}_annotate_", ".tmp", parent)
     var moved = false
@@ -617,7 +634,7 @@ internal fun rewriteCsvWithSuspiciousNotesAtomically(
                     var lineIndex = 0L
                     var line = reader.readLine()
                     while (line != null) {
-                        val outLine = TriggerSummaryFormat.annotateEdgeLine(line, suspicious)
+                        val outLine = TriggerSummaryFormat.annotateEdgeLine(line, annotations)
                         lineWriterHook?.invoke(lineIndex, outLine)
                         writer.write(outLine)
                         writer.write('\n'.code)
