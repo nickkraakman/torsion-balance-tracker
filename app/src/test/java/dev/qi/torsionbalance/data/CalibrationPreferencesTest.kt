@@ -221,4 +221,24 @@ class CalibrationPreferencesTest {
         assertEquals(-1.0, state.signMultiplier, 0.0)
         assertTrue(state.calibrationComplete)
     }
+
+    @Test
+    fun loadPrefs_sanitizesNonFiniteAndNegativeScaleAndArmLength() {
+        for (bad in listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, -1.5)) {
+            val state = CalibrationPreferences.stateFromMap(
+                mapOf(
+                    CalibrationPreferences.Keys.MM_PER_PIXEL to bad,
+                    CalibrationPreferences.Keys.ARM_LENGTH_MM to bad,
+                    CalibrationPreferences.Keys.ZERO_X_REL_PX to bad,
+                    CalibrationPreferences.Keys.SIGN_MULTIPLIER to Double.NaN,
+                ),
+            )
+            assertEquals("mmPerPixel for $bad", 0.0, state.mmPerPixel, 0.0)
+            assertEquals("armLengthMm for $bad", 0.0, state.armLengthMm, 0.0)
+            assertEquals("signMultiplier", 1.0, state.signMultiplier, 0.0)
+            if (!bad.isFinite()) {
+                assertEquals("zeroXRelPx for $bad", 0.0, state.zeroXRelPx, 0.0)
+            }
+        }
+    }
 }

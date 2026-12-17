@@ -292,10 +292,10 @@ class MarkerTracker(
         if (armDet.found && refDet.found && flags == TrackingFlags.OK) {
             xRel = (arm.x - reference.x).toDouble()
             yRel = (arm.y - reference.y).toDouble()
-            if (mmPerPixel > 0.0) {
+            if (mmPerPixel.isFinite() && mmPerPixel > 0.0 && zeroXRelPx.isFinite() && signMultiplier.isFinite()) {
                 dispRaw = signMultiplier * (xRel - zeroXRelPx) * mmPerPixel
                 dispFilt = kalman.update(dispRaw)
-                if (armLengthMm > 0.0) {
+                if (armLengthMm.isFinite() && armLengthMm > 0.0) {
                     angle = atan2(dispRaw, armLengthMm)
                 }
             }

@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import dev.qi.torsionbalance.MainViewModel
 import dev.qi.torsionbalance.SampleRate
+import dev.qi.torsionbalance.data.CalibrationValidation
 import dev.qi.torsionbalance.data.ExperimentCsvFormat
 import dev.qi.torsionbalance.vision.KalmanFilter1D
 import dev.qi.torsionbalance.vision.MarkerTrackLogic
@@ -50,8 +51,10 @@ fun SettingsScreen(
     val context = LocalContext.current
 
     var armLength by remember { mutableStateOf("") }
+    var armLengthError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(calibration.armLengthMm) {
         armLength = if (calibration.armLengthMm > 0) calibration.armLengthMm.toString() else ""
+        armLengthError = null
     }
 
     var blobMin by remember { mutableStateOf(calibration.blobAreaMin.toFloat()) }
@@ -144,13 +147,24 @@ fun SettingsScreen(
 
             OutlinedTextField(
                 value = armLength,
-                onValueChange = { armLength = it },
+                onValueChange = {
+                    armLength = it
+                    armLengthError = null
+                },
+                isError = armLengthError != null,
+                supportingText = armLengthError?.let { msg -> { Text(msg) } },
                 label = { Text("Arm length (mm)") },
                 modifier = Modifier.fillMaxWidth(),
             )
             Button(
                 onClick = {
-                    armLength.toDoubleOrNull()?.let { viewModel.setArmLength(it) }
+                    val parsed = CalibrationValidation.parsePositiveFiniteMm(armLength)
+                    if (parsed == null) {
+                        armLengthError = "Arm length must be a positive number (mm)"
+                    } else {
+                        armLengthError = null
+                        viewModel.setArmLength(parsed)
+                    }
                 },
                 modifier = Modifier.padding(vertical = 8.dp),
             ) { Text("Save arm length") }

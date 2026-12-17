@@ -10,6 +10,7 @@ import dev.qi.torsionbalance.camera.CameraController
 import dev.qi.torsionbalance.camera.LockedCameraSettings
 import dev.qi.torsionbalance.camera.PreviewCoordinateMapper
 import dev.qi.torsionbalance.data.CalibrationStore
+import dev.qi.torsionbalance.data.CalibrationValidation
 import dev.qi.torsionbalance.data.ExperimentCsvFormat
 import dev.qi.torsionbalance.data.ExperimentFileInfo
 import dev.qi.torsionbalance.data.ExperimentRecorder
@@ -34,7 +35,6 @@ import org.opencv.android.Utils
 import org.opencv.core.Mat
 import org.opencv.core.Rect
 import kotlin.math.abs
-import kotlin.math.hypot
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -94,7 +94,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _signSource = MutableStateFlow(SignSource.NONE)
     val signSource: StateFlow<SignSource> = _signSource.asStateFlow()
 
-    var scaleKnownMm: Double = 10.0
+    var scaleKnownMm: Double? = 10.0
+        private set
     @Volatile
     private var signNudgeDetector: SignNudgeDetector? = null
 
@@ -156,7 +157,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun shouldTrack(cal: CalibrationState, mode: AppMode): Boolean = when (mode) {
         AppMode.CALIBRATE -> true
         AppMode.RECORDING -> true
-        AppMode.LIVE -> cal.calibrationComplete && cal.mmPerPixel > 0
+        AppMode.LIVE -> cal.calibrationComplete && CalibrationValidation.isValidScaleMmPerPixel(cal.mmPerPixel)
     }
 
     private fun resetMaxDeflection() {
@@ -389,14 +390,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun commitScaleFirstPoint(tapX: Float, tapY: Float) {
+        val knownMm = scaleKnownMm
+        if (knownMm == null || !CalibrationValidation.isValidKnownDistanceMm(knownMm)) {
+            _statusMessage.value = "Enter a positive known distance (mm) before setting scale"
+            return
+        }
         viewModelScope.launch {
             _scaleOverlay.value = ScaleCalibrationOverlay(
                 point1 = Point2D(tapX, tapY),
-                knownDistanceMm = scaleKnownMm,
+                knownDistanceMm = knownMm,
             )
             _calibrationStep.value = CalibrationStep.SET_SCALE_SECOND_POINT
             _statusMessage.value =
-                "Press and drag to second point (${scaleKnownMm} mm apart), release to set"
+                "Press and drag to second point ($knownMm mm apart), release to set"
         }
     }
 
@@ -458,15 +464,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun handleScaleSecond(tapX: Float, tapY: Float) {
         val overlay = _scaleOverlay.value ?: return
-        val pxDist = hypot(
-            (tapX - overlay.point1.x).toDouble(),
-            (tapY - overlay.point1.y).toDouble(),
-        ).coerceAtLeast(1.0)
-        val mmPerPixel = scaleKnownMm / pxDist
-        _scaleOverlay.value = overlay.copy(point2 = Point2D(tapX, tapY))
-        calibrationStore.update { it.copy(mmPerPixel = mmPerPixel) }
-        _calibrationStep.value = CalibrationStep.SET_ZERO
-        _statusMessage.value = "Place balance at rest, then tap Zero"
+        val point2 = Point2D(tapX, tapY)
+        when (val result = CalibrationValidation.computeScaleMmPerPixel(overlay.point1, point2, overlay.knownDistanceMm)) {
+            is CalibrationValidation.ScaleResult.Invalid -> {
+                _statusMessage.value = result.reason
+                return
+            }
+            is CalibrationValidation.ScaleResult.Valid -> {
+                _scaleOverlay.value = overlay.copy(point2 = point2)
+                calibrationStore.update { it.copy(mmPerPixel = result.mmPerPixel) }
+                _calibrationStep.value = CalibrationStep.SET_ZERO
+                _statusMessage.value = "Place balance at rest, then tap Zero"
+            }
+        }
     }
 
     fun setZero() {
@@ -621,7 +631,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setArmLength(mm: Double) {
+    fun setArmLength(mm: Double): Boolean {
+        if (!CalibrationValidation.isValidExplicitArmLengthMm(mm)) {
+            _statusMessage.value = "Arm length must be a positive number (mm)"
+            return false
+        }
         viewModelScope.launch {
             calibrationStore.update { it.copy(armLengthMm = mm) }
             if (_calibrationStep.value == CalibrationStep.SET_ARM_LENGTH) {
@@ -630,9 +644,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _statusMessage.value = "Arm length saved"
             }
         }
+        return true
+    }
+
+    fun updateScaleKnownMmInput(input: String) {
+        val parsed = CalibrationValidation.parsePositiveFiniteMm(input)
+        scaleKnownMm = parsed
+        if (parsed != null) {
+            _scaleOverlay.value?.let { overlay ->
+                _scaleOverlay.value = overlay.copy(knownDistanceMm = parsed)
+            }
+        }
     }
 
     fun updateScaleKnownMm(mm: Double) {
+        if (!CalibrationValidation.isValidKnownDistanceMm(mm)) {
+            scaleKnownMm = null
+            return
+        }
         scaleKnownMm = mm
         _scaleOverlay.value?.let { overlay ->
             _scaleOverlay.value = overlay.copy(knownDistanceMm = mm)
@@ -657,9 +686,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startRecording(name: String) {
         val cal = _calibration.value
-        if (!cal.calibrationComplete || cal.mmPerPixel <= 0) {
-            _statusMessage.value = "Complete calibration before recording"
-            return
+        when (val check = CalibrationValidation.validateForRecording(cal)) {
+            is CalibrationValidation.RecordingCheck.Invalid -> {
+                _statusMessage.value = check.reason
+                return
+            }
+            CalibrationValidation.RecordingCheck.Valid -> Unit
         }
         if (!cal.signConfigured) {
             beginSignNudge(

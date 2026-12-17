@@ -42,16 +42,20 @@ object CalibrationPreferences {
     }
 
     fun stateFromMap(prefs: Map<String, Any?>): CalibrationState {
+        val rawMmPerPixel = prefs.doubleOr(Keys.MM_PER_PIXEL, 0.0)
+        val rawZeroXRelPx = prefs.doubleOr(Keys.ZERO_X_REL_PX, 0.0)
+        val rawSign = prefs.doubleOr(Keys.SIGN_MULTIPLIER, 1.0)
+        val rawArmLengthMm = prefs.doubleOr(Keys.ARM_LENGTH_MM, 0.0)
         return CalibrationState(
-            mmPerPixel = prefs.doubleOr(Keys.MM_PER_PIXEL, 0.0),
-            zeroXRelPx = prefs.doubleOr(Keys.ZERO_X_REL_PX, 0.0),
-            signMultiplier = prefs.doubleOr(Keys.SIGN_MULTIPLIER, 1.0),
+            mmPerPixel = CalibrationValidation.sanitizeLoadedScale(rawMmPerPixel),
+            zeroXRelPx = rawZeroXRelPx.takeIf { it.isFinite() } ?: 0.0,
+            signMultiplier = rawSign.takeIf { it.isFinite() && it != 0.0 } ?: 1.0,
             // Legacy installs completed calibration via nudge but have no sign_configured key.
             signConfigured = when (val configured = prefs[Keys.SIGN_CONFIGURED]) {
                 is Boolean -> configured
                 else -> prefs.booleanOr(Keys.CALIBRATION_COMPLETE, false)
             },
-            armLengthMm = prefs.doubleOr(Keys.ARM_LENGTH_MM, 0.0),
+            armLengthMm = CalibrationValidation.sanitizeLoadedArmLength(rawArmLengthMm),
             armSeedX = prefs.floatOr(Keys.ARM_SEED_X, 0f),
             armSeedY = prefs.floatOr(Keys.ARM_SEED_Y, 0f),
             refSeedX = prefs.floatOr(Keys.REF_SEED_X, 0f),
