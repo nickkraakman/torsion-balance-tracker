@@ -12,6 +12,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.FileWriter
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.nio.file.AtomicMoveNotSupportedException
@@ -26,6 +27,9 @@ import java.util.zip.ZipOutputStream
 class ExperimentRecorder(
     private val context: Context,
     private val experimentsDirOverride: File? = null,
+    private val writerFactory: (File) -> BufferedWriter = { file ->
+        BufferedWriter(FileWriter(file), 32 * 1024)
+    },
 ) {
 
     companion object {
@@ -55,12 +59,20 @@ class ExperimentRecorder(
     private var lastLedOn: Boolean? = null
     private var triggerAccumulator = TriggerRunAccumulator()
     private var lockWatch = CameraLockWatch()
+    @Volatile
+    private var recordedWriteError: Throwable? = null
+    @Volatile
+    private var lastStorageError: Throwable? = null
 
     val isRecording: Boolean
         get() = recordingOpen
 
     val currentSessionId: Long
         get() = activeSessionId
+
+    /** Most recent storage/finalization error from start, write, MARK, or stop (null when clean). */
+    val lastError: Throwable?
+        get() = lastStorageError
 
     val currentExperimentFile: File?
         get() = synchronized(activeFileLock) { currentFile ?: finalizingFile }
@@ -100,55 +112,92 @@ class ExperimentRecorder(
         synchronized(finalizeLock) {
             stopInternal(writeSummary = true)
             synchronized(writerLock) {
+                val dir = experimentsDir()
+                if ((!dir.exists() && !dir.mkdirs()) || !dir.isDirectory || !dir.canWrite()) {
+                    val err = IOException("Experiments directory is not writable: ${dir.absolutePath}")
+                    lastStorageError = err
+                    throw err
+                }
                 val safeName = experimentName.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "experiment" }
                 val stamp = SimpleDateFormat("yyyyMMdd'T'HHmmss", Locale.US).format(Date())
-                val file = File(experimentsDir(), "${safeName}_$stamp.csv")
-                sampleCount = 0
-                markCounter = 0
-                processedFrameIndex = 0L
-                timestampClock.reset()
-                lastCaptureTimestampMs = 0L
-                lastLedOn = null
-                triggerAccumulator = TriggerRunAccumulator()
-                lockWatch = CameraLockWatch(camera)
-                lastFlushMs = System.currentTimeMillis()
-                synchronized(activeFileLock) {
-                    currentFile = file
-                }
-                writer = BufferedWriter(FileWriter(file), 32 * 1024).also { w ->
+                val file = File(dir, "${safeName}_$stamp.csv")
+                var createdWriter: BufferedWriter? = null
+                try {
+                    val w = writerFactory(file)
+                    createdWriter = w
                     ExperimentCsvFormat.metadataLines(signMultiplier, signSource, camera).forEach { line ->
                         w.write(line)
                         w.newLine()
                     }
                     w.write(ExperimentCsvFormat.HEADER)
                     w.newLine()
+                    sampleCount = 0
+                    markCounter = 0
+                    processedFrameIndex = 0L
+                    timestampClock.reset()
+                    lastCaptureTimestampMs = 0L
+                    lastLedOn = null
+                    triggerAccumulator = TriggerRunAccumulator()
+                    lockWatch = CameraLockWatch(camera)
+                    lastFlushMs = System.currentTimeMillis()
+                    recordedWriteError = null
+                    lastStorageError = null
+                    writer = w
+                    synchronized(activeFileLock) {
+                        currentFile = file
+                    }
+                    val sessionId = ++nextSessionId
+                    activeSessionId = sessionId
+                    recordingOpen = true
+                    return StartedRecording(file = file, sessionId = sessionId)
+                } catch (e: Throwable) {
+                    try {
+                        createdWriter?.close()
+                    } catch (closeErr: Exception) {
+                        e.addSuppressed(closeErr)
+                    }
+                    if (file.exists() && file.length() == 0L) {
+                        file.delete()
+                    }
+                    writer = null
+                    recordingOpen = false
+                    activeSessionId = 0L
+                    synchronized(activeFileLock) {
+                        currentFile = null
+                    }
+                    lastStorageError = e
+                    throw e
                 }
-                val sessionId = ++nextSessionId
-                activeSessionId = sessionId
-                recordingOpen = true
-                return StartedRecording(file = file, sessionId = sessionId)
             }
         }
     }
 
-    fun stop() {
+    fun stop(): StopRecordingResult {
         synchronized(finalizeLock) {
-            stopInternal(writeSummary = true)
+            return stopInternal(writeSummary = true)
         }
     }
 
     /**
-     * Closes the recording. Summary failures must not leave [writer] open
-     * or [isRecording] stuck true. Any post-close suspicious-hold annotation
-     * streams through a sibling temp file and atomic rename outside [writerLock]
-     * so analysis frames are not blocked and the original CSV is never truncated.
+     * Closes the recording and reports any summary-write, flush, close, or post-close annotation
+     * failure in the returned [StopRecordingResult] instead of discarding it.
+     *
+     * Summary failures must not leave [writer] open or [isRecording] stuck true. Any post-close
+     * suspicious/uncertain-hold annotation streams through a sibling temp file and atomic rename
+     * outside [writerLock] so analysis frames are not blocked and the original CSV is never truncated.
      */
-    private fun stopInternal(writeSummary: Boolean) {
+    private fun stopInternal(writeSummary: Boolean): StopRecordingResult {
         var summaryForNotes: TriggerRunSummary? = null
         var csvForNotes: File? = null
+        var fileBeingClosed: File?
+        var primaryError: Throwable?
         synchronized(writerLock) {
-            val fileBeingClosed = synchronized(activeFileLock) { currentFile }
-            runRecordingTeardown(
+            fileBeingClosed = synchronized(activeFileLock) { currentFile }
+            val priorError = recordedWriteError
+            recordedWriteError = null
+            var flushError: Throwable? = null
+            var closeError: Throwable? = null
+            val blockResult = runRecordingTeardown(
                 block = {
                     if (writeSummary && writer != null) {
                         val stopFrameIndex = if (processedFrameIndex > 0L) {
@@ -194,13 +243,13 @@ class ExperimentRecorder(
                 teardown = {
                     try {
                         writer?.flush()
-                    } catch (_: Exception) {
-                        // ignore flush errors during teardown
+                    } catch (e: Exception) {
+                        flushError = e
                     }
                     try {
                         writer?.close()
-                    } catch (_: Exception) {
-                        // ignore close errors during teardown
+                    } catch (e: Exception) {
+                        closeError = e
                     }
                     writer = null
                     recordingOpen = false
@@ -212,23 +261,63 @@ class ExperimentRecorder(
                     }
                 },
             )
+            primaryError = combineErrors(priorError, blockResult.exceptionOrNull(), flushError, closeError)
+            if (primaryError != null) {
+                lastStorageError = primaryError
+            }
         }
-        // ON edges are written before hold duration is known; stream-annotate via temp file + atomic rename.
+        // ON edges are written before hold duration/gaps are known; stream-annotate via temp file + atomic rename.
+        var annotationWarning: Throwable? = null
         try {
             val summary = summaryForNotes
             val csv = csvForNotes
-            if (summary != null && csv != null && summary.edges.any { it.needsAnnotation }) {
+            if (primaryError == null && summary != null && csv != null && summary.edges.any { it.needsAnnotation }) {
                 try {
                     rewriteCsvWithSuspiciousNotesAtomically(csv, summary.edges)
-                } catch (_: Exception) {
-                    // Annotation is best-effort; original CSV remains intact and summary rows
-                    // already record suspicious_long_holds.
+                } catch (e: Exception) {
+                    // Original CSV remains intact with LED_SUMMARY rows, but report the skipped annotation.
+                    annotationWarning = e
                 }
             }
         } finally {
             synchronized(activeFileLock) {
                 finalizingFile = null
             }
+        }
+        return StopRecordingResult(
+            file = fileBeingClosed,
+            error = primaryError,
+            annotationWarning = annotationWarning,
+        )
+    }
+
+    private fun combineErrors(vararg errors: Throwable?): Throwable? {
+        var primary: Throwable? = null
+        for (err in errors) {
+            if (err == null) continue
+            if (primary == null) {
+                primary = err
+            } else if (err !== primary) {
+                primary.addSuppressed(err)
+            }
+        }
+        return primary
+    }
+
+    private fun handleMidRunWriteFailureLocked(error: IOException) {
+        recordedWriteError = error
+        lastStorageError = error
+        try {
+            writer?.close()
+        } catch (closeErr: Exception) {
+            error.addSuppressed(closeErr)
+        }
+        writer = null
+        recordingOpen = false
+        activeSessionId = 0L
+        timestampClock.reset()
+        synchronized(activeFileLock) {
+            currentFile = null
         }
     }
 
@@ -275,62 +364,68 @@ class ExperimentRecorder(
         )
 
         var forceFlush = false
-        if (gap != null) {
-            w.write(
-                ExperimentCsvFormat.captureGapRow(
-                    timestampMs = timestampMs,
-                    gapMs = gap.gapMs,
-                    expectedPeriodMs = gap.expectedPeriodMs,
-                    openLedHold = hadOpenHold,
-                    frameIndex = frameIndex,
-                    ledOn = ledOn,
-                ),
-            )
-            w.newLine()
-            forceFlush = true
-        }
-        if (ledLogging && ledObs != null) {
-            val isFirstRecordedFrame = frameIndex == 0L
-            val emitOn = ledObs.edge == LedEdge.ON || (isFirstRecordedFrame && ledObs.ledOn)
-            if (emitOn) {
-                val note = TriggerSummaryFormat.edgeNote(
-                    suspiciousLongHold = triggerAccumulator.isEdgeSuspicious(frameIndex, on = true),
-                    uncertainCaptureGap = triggerAccumulator.isEdgeUncertain(frameIndex, on = true),
+        val writeSampleRow: Boolean
+        try {
+            if (gap != null) {
+                w.write(
+                    ExperimentCsvFormat.captureGapRow(
+                        timestampMs = timestampMs,
+                        gapMs = gap.gapMs,
+                        expectedPeriodMs = gap.expectedPeriodMs,
+                        openLedHold = hadOpenHold,
+                        frameIndex = frameIndex,
+                        ledOn = ledOn,
+                    ),
                 )
-                w.write(ExperimentCsvFormat.eventRow(timestampMs, "LED_ON", note, frameIndex, true))
                 w.newLine()
-            }
-            // Skip unmatched OFF (e.g. OFF transition on frame 0 with no open hold).
-            if (ledObs.edge == LedEdge.OFF && hadOpenHold) {
-                val note = TriggerSummaryFormat.edgeNote(
-                    suspiciousLongHold = triggerAccumulator.isEdgeSuspicious(frameIndex, on = false),
-                    uncertainCaptureGap = triggerAccumulator.isEdgeUncertain(frameIndex, on = false),
-                )
-                w.write(ExperimentCsvFormat.eventRow(timestampMs, "LED_OFF", note, frameIndex, false))
-                w.newLine()
-            }
-        }
-
-        if (camera != null) {
-            val drops = lockWatch.onFrame(camera)
-            if (drops.isNotEmpty()) {
-                drops.forEach { drop ->
-                    w.write(ExperimentCsvFormat.lockDropRow(timestampMs, drop, camera, frameIndex, lastLedOn))
-                    w.newLine()
-                }
                 forceFlush = true
             }
-        }
+            if (ledLogging && ledObs != null) {
+                val isFirstRecordedFrame = frameIndex == 0L
+                val emitOn = ledObs.edge == LedEdge.ON || (isFirstRecordedFrame && ledObs.ledOn)
+                if (emitOn) {
+                    val note = TriggerSummaryFormat.edgeNote(
+                        suspiciousLongHold = triggerAccumulator.isEdgeSuspicious(frameIndex, on = true),
+                        uncertainCaptureGap = triggerAccumulator.isEdgeUncertain(frameIndex, on = true),
+                    )
+                    w.write(ExperimentCsvFormat.eventRow(timestampMs, "LED_ON", note, frameIndex, true))
+                    w.newLine()
+                }
+                // Skip unmatched OFF (e.g. OFF transition on frame 0 with no open hold).
+                if (ledObs.edge == LedEdge.OFF && hadOpenHold) {
+                    val note = TriggerSummaryFormat.edgeNote(
+                        suspiciousLongHold = triggerAccumulator.isEdgeSuspicious(frameIndex, on = false),
+                        uncertainCaptureGap = triggerAccumulator.isEdgeUncertain(frameIndex, on = false),
+                    )
+                    w.write(ExperimentCsvFormat.eventRow(timestampMs, "LED_OFF", note, frameIndex, false))
+                    w.newLine()
+                }
+            }
 
-        val writeSampleRow = ledLogging || shouldEmitSample(timestampMs)
-        if (writeSampleRow) {
-            w.write(ExperimentCsvFormat.sampleRow(timestampMs, result, frameIndex, ledOn, camera))
-            w.newLine()
-            sampleCount++
-        }
+            if (camera != null) {
+                val drops = lockWatch.onFrame(camera)
+                if (drops.isNotEmpty()) {
+                    drops.forEach { drop ->
+                        w.write(ExperimentCsvFormat.lockDropRow(timestampMs, drop, camera, frameIndex, lastLedOn))
+                        w.newLine()
+                    }
+                    forceFlush = true
+                }
+            }
 
-        if (forceFlush || writeSampleRow || (ledLogging && ledObs != null)) {
-            flushIfNeeded(force = forceFlush)
+            writeSampleRow = ledLogging || shouldEmitSample(timestampMs)
+            if (writeSampleRow) {
+                w.write(ExperimentCsvFormat.sampleRow(timestampMs, result, frameIndex, ledOn, camera))
+                w.newLine()
+                sampleCount++
+            }
+
+            if (forceFlush || writeSampleRow || (ledLogging && ledObs != null)) {
+                flushIfNeeded(force = forceFlush)
+            }
+        } catch (e: IOException) {
+            handleMidRunWriteFailureLocked(e)
+            return RecordedFrameResult.failed(e)
         }
 
         RecordedFrameResult(
@@ -469,10 +564,15 @@ class ExperimentRecorder(
             val ts = timestampMs ?: lastCaptureTimestampMs
             val idx = frameIndex ?: (processedFrameIndex - 1).coerceAtLeast(0L)
             val label = note.ifBlank { "mark_$markCounter" }
-            w.write(ExperimentCsvFormat.eventRow(ts, "SYNC", label, idx, lastLedOn))
-            w.newLine()
-            flushIfNeeded(force = true)
-            return true
+            return try {
+                w.write(ExperimentCsvFormat.eventRow(ts, "SYNC", label, idx, lastLedOn))
+                w.newLine()
+                flushIfNeeded(force = true)
+                true
+            } catch (e: IOException) {
+                handleMidRunWriteFailureLocked(e)
+                false
+            }
         }
     }
 
@@ -561,12 +661,21 @@ data class StartedRecording(
     val sessionId: Long,
 )
 
+data class StopRecordingResult(
+    val file: File?,
+    val error: Throwable? = null,
+    val annotationWarning: Throwable? = null,
+) {
+    val isSuccess: Boolean get() = error == null
+}
+
 data class RecordedFrameResult(
     val recorded: Boolean,
     val sampleWritten: Boolean,
     val timestampMs: Long,
     val frameIndex: Long,
     val sampleCount: Int,
+    val writeError: Throwable? = null,
 ) {
     companion object {
         val SKIPPED = RecordedFrameResult(
@@ -575,6 +684,16 @@ data class RecordedFrameResult(
             timestampMs = 0L,
             frameIndex = -1L,
             sampleCount = 0,
+            writeError = null,
+        )
+
+        fun failed(error: Throwable): RecordedFrameResult = RecordedFrameResult(
+            recorded = false,
+            sampleWritten = false,
+            timestampMs = 0L,
+            frameIndex = -1L,
+            sampleCount = 0,
+            writeError = error,
         )
     }
 }

@@ -321,7 +321,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        if (recorded.recorded && activeRecordingSession?.sessionId == activeSession?.sessionId) {
+        val writeError = recorded.writeError
+        if (writeError != null) {
+            activeRecordingSession = null
+            _appMode.value = AppMode.LIVE
+            applyLiveCalibrationToDetectors(_calibration.value)
+            val detail = writeError.message?.takeIf { it.isNotBlank() }
+                ?: writeError::class.java.simpleName
+            _statusMessage.value = "Recording stopped — storage error: $detail (partial file preserved)"
+            refreshExperiments()
+        } else if (recorded.recorded && activeRecordingSession?.sessionId == activeSession?.sessionId) {
             _recordingSampleCount.value = recorded.sampleCount
             _recordingElapsedMs.value = recorded.timestampMs
         }
@@ -400,7 +409,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _appMode.value = AppMode.CALIBRATE
         if (wasRecording) {
             viewModelScope.launch {
-                recordingLifecycle.ensureClosedForModeAsync(AppMode.RECORDING, AppMode.CALIBRATE)
+                val outcome = recordingLifecycle.stopForModeAsync(AppMode.RECORDING, AppMode.CALIBRATE)
+                if (outcome.result?.error != null) {
+                    _statusMessage.value = outcome.statusMessage()
+                }
                 refreshExperiments()
             }
         }
@@ -425,11 +437,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ): Boolean {
         val current = _appMode.value
         _appMode.value = targetMode
-        val stopped = recordingLifecycle.ensureClosedForModeAsync(current, targetMode)
-        if (stopped && refreshList) {
+        val outcome = recordingLifecycle.stopForModeAsync(current, targetMode)
+        if (outcome.result?.error != null) {
+            _statusMessage.value = outcome.statusMessage()
+        }
+        if (outcome.stopped && refreshList) {
             refreshExperiments()
         }
-        return stopped
+        return outcome.stopped
     }
 
     private suspend fun updateCalibrationField(transform: (CalibrationState) -> CalibrationState) {
@@ -795,7 +810,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _appMode.value = AppMode.CALIBRATE
         if (wasRecording) {
             viewModelScope.launch {
-                recordingLifecycle.ensureClosedForModeAsync(AppMode.RECORDING, AppMode.CALIBRATE)
+                val outcome = recordingLifecycle.stopForModeAsync(AppMode.RECORDING, AppMode.CALIBRATE)
+                if (outcome.result?.error != null) {
+                    _statusMessage.value = outcome.statusMessage()
+                }
                 refreshExperiments()
             }
         }
@@ -918,12 +936,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val source = _signSource.value.let {
             if (it == SignSource.NONE) SignSource.SAVED else it
         }
-        val started = recorder.startSession(
-            name,
-            signMultiplier = session.signMultiplier,
-            signSource = source,
-            camera = cameraController.latestCaptureMetadata(),
-        )
+        val started = try {
+            recorder.startSession(
+                name,
+                signMultiplier = session.signMultiplier,
+                signSource = source,
+                camera = cameraController.latestCaptureMetadata(),
+            )
+        } catch (e: Exception) {
+            activeRecordingSession = null
+            applyLiveCalibrationToDetectors(_calibration.value)
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName
+            _statusMessage.value = "Could not start recording — storage error: $detail"
+            return
+        }
         _recordingSampleCount.value = 0
         _recordingElapsedMs.value = 0L
         activeRecordingSession = ActiveRecordingSession(started.sessionId, session)
@@ -942,20 +968,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!wasRecording) return
         _statusMessage.value = "Stopping recording…"
         viewModelScope.launch {
-            val stopped = recordingLifecycle.ensureClosedForModeAsync(AppMode.RECORDING, AppMode.LIVE)
-            if (stopped) {
+            val outcome = recordingLifecycle.stopForModeAsync(AppMode.RECORDING, AppMode.LIVE)
+            if (outcome.stopped) {
                 refreshExperiments()
-                _statusMessage.value = "Recording stopped"
+                _statusMessage.value = outcome.statusMessage()
             }
         }
     }
 
     fun markEvent(note: String = "") {
         val written = recorder.writeMark(note = note)
-        _statusMessage.value = if (written) {
-            "MARK event written"
+        if (written) {
+            _statusMessage.value = "MARK event written"
+            return
+        }
+        val err = recorder.lastError
+        if (err != null && activeRecordingSession != null) {
+            activeRecordingSession = null
+            _appMode.value = AppMode.LIVE
+            applyLiveCalibrationToDetectors(_calibration.value)
+            val detail = err.message?.takeIf { it.isNotBlank() } ?: err::class.java.simpleName
+            _statusMessage.value = "Recording stopped — storage error during MARK: $detail (partial file preserved)"
+            refreshExperiments()
         } else {
-            "Start recording before MARK"
+            _statusMessage.value = "Start recording before MARK"
         }
     }
 
@@ -1006,8 +1042,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun exportZip(onReady: (java.io.File) -> Unit) {
         viewModelScope.launch {
-            val zip = withContext(Dispatchers.IO) { recorder.exportAllZip() }
-            onReady(zip)
+            try {
+                val zip = withContext(Dispatchers.IO) { recorder.exportAllZip() }
+                onReady(zip)
+            } catch (e: Exception) {
+                val detail = e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName
+                _statusMessage.value = "Export failed — storage error: $detail"
+            }
         }
     }
 
