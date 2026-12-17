@@ -19,6 +19,7 @@ import dev.qi.torsionbalance.data.ExperimentFileInfo
 import dev.qi.torsionbalance.data.ExperimentRecorder
 import dev.qi.torsionbalance.data.RecordingLifecycleController
 import dev.qi.torsionbalance.data.RecordingSessionConfig
+import dev.qi.torsionbalance.data.SampleRateThinner
 import dev.qi.torsionbalance.data.TriggerRunAccumulator
 import dev.qi.torsionbalance.vision.FlashDetector
 import dev.qi.torsionbalance.vision.LedEdge
@@ -109,7 +110,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var signNudgeDetector: SignNudgeDetector? = null
 
-    private var lastSampleEmitMs: Long = 0L
+    private val sampleRateThinner = SampleRateThinner()
     private var openCvReady = false
     @Volatile
     private var lastFrameWidth: Int = 0
@@ -327,7 +328,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             recorder.noteCameraState(timestampMs, frameIndex, camera)
             // LED state must be on every processed frame; sample-rate thinning would drop edges.
             val sampleRate = session?.sampleRate ?: cal.sampleRate
-            if (ledLogging || shouldEmitSample(timestampMs, sampleRate)) {
+            if (ledLogging || sampleRateThinner.shouldEmit(timestampMs, sampleRate)) {
                 recorder.writeSample(result, timestampMs, frameIndex, ledOn, camera)
                 _recordingSampleCount.update { it + 1 }
             }
@@ -400,19 +401,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             else -> Unit
         }
-    }
-
-    private fun shouldEmitSample(timestampMs: Long, rate: SampleRate): Boolean {
-        val intervalMs = when (rate) {
-            SampleRate.EVERY_FRAME -> 0L
-            SampleRate.HZ_30 -> 33L
-            SampleRate.HZ_10 -> 100L
-            SampleRate.HZ_1 -> 1000L
-        }
-        if (intervalMs == 0L) return true
-        if (timestampMs - lastSampleEmitMs < intervalMs) return false
-        lastSampleEmitMs = timestampMs
-        return true
     }
 
     fun startCalibration() {
@@ -932,7 +920,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             return
         }
-        lastSampleEmitMs = 0L
+        sampleRateThinner.reset()
         resetMaxDeflection()
         val session = RecordingSessionConfig.fromCalibration(cal)
         applySessionConfigToDetectors(session)
