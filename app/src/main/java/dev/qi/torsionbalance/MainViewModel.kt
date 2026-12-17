@@ -7,6 +7,7 @@ import androidx.camera.core.ImageProxy
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.qi.torsionbalance.camera.CameraController
+import dev.qi.torsionbalance.camera.CameraLockRestoreCoordinator
 import dev.qi.torsionbalance.camera.LockedCameraSettings
 import dev.qi.torsionbalance.camera.MeteringTarget
 import dev.qi.torsionbalance.camera.PreviewCoordinateMapper
@@ -31,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -105,7 +107,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var lastSampleEmitMs: Long = 0L
     private var openCvReady = false
+    @Volatile
     private var lastFrameWidth: Int = 0
+    @Volatile
     private var lastFrameHeight: Int = 0
     private var signSourceHydrated = false
 
@@ -122,6 +126,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var trackerRestoredFromStore = false
 
     private val calibrationTransaction = CalibrationTransaction()
+    private val cameraLockRestore = CameraLockRestoreCoordinator()
 
     @Volatile
     private var activeRecordingConfig: RecordingSessionConfig? = null
@@ -1080,10 +1085,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             calibrationTransaction.cancel()
             calibrationStore.reset()
             cameraController.unlock()
-            if (cameraController.isLocked) {
-            viewModelScope.launch { cameraController.unlock() }
-        }
-        tracker.reset()
+            tracker.reset()
             trackerRestoredFromStore = false
             signNudgeDetector = null
             _signSource.value = SignSource.NONE
@@ -1101,45 +1103,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun restoreCameraLockIfNeeded() {
         viewModelScope.launch {
-            val cal = _calibration.value
-            if (!cal.cameraLocked || cameraController.isLocked) return@launch
-            if (cal.exposureTimeNs > 0L && cal.isoSensitivity > 0) {
-                // Prefer persisted manual AE/focus — do not re-meter (avoids centre AE drift).
-                val restored = cameraController.restorePersistedLock(
-                    LockedCameraSettings(
-                        exposureTimeNs = cal.exposureTimeNs,
-                        sensitivity = cal.isoSensitivity,
-                        frameDurationNs = cal.frameDurationNs,
-                        focusDistance = cal.focusDistance,
-                    ),
-                )
-                if (restored.verified) {
+            val outcome = cameraLockRestore.restoreIfNeeded(
+                awaitPersistedCalibration = { calibrationStore.calibrationFlow.first() },
+                isCalibrationInProgress = {
+                    calibrationTransaction.isActive || _appMode.value == AppMode.CALIBRATE
+                },
+                isCameraLocked = { cameraController.isLocked },
+                currentFrameSize = { lastFrameWidth to lastFrameHeight },
+                restorePersisted = { settings -> cameraController.restorePersistedLock(settings) },
+                sampleAndLockLegacy = { target -> cameraController.sampleAndLock(target) },
+            )
+            when (outcome) {
+                CameraLockRestoreCoordinator.Outcome.Skipped -> Unit
+                is CameraLockRestoreCoordinator.Outcome.Restored -> {
+                    if (outcome.persistSettings) {
+                        outcome.result.settings?.let { locked ->
+                            calibrationStore.update {
+                                it.copy(
+                                    exposureTimeNs = locked.exposureTimeNs,
+                                    isoSensitivity = locked.sensitivity,
+                                    frameDurationNs = locked.frameDurationNs,
+                                    focusDistance = locked.focusDistance,
+                                )
+                            }
+                        }
+                    }
                     _statusMessage.value = "Camera lock restored from calibration"
-                    return@launch
                 }
-                _statusMessage.value =
-                    "Camera lock could not be restored (${restored.reason ?: "unconfirmed"}) — re-lock in Calibrate"
-                return@launch
-            }
-            // Legacy calibrations without persisted AE: meter once on the arm, then persist.
-            val target = armMeteringTarget(cal)
-            val lockedResult = cameraController.sampleAndLock(target)
-            if (!lockedResult.verified) {
-                _statusMessage.value =
-                    "Camera lock could not be restored (${lockedResult.reason ?: "unconfirmed"}) — re-lock in Calibrate"
-                return@launch
-            }
-            lockedResult.settings?.let { locked ->
-                calibrationStore.update {
-                    it.copy(
-                        exposureTimeNs = locked.exposureTimeNs,
-                        isoSensitivity = locked.sensitivity,
-                        frameDurationNs = locked.frameDurationNs,
-                        focusDistance = locked.focusDistance,
-                    )
+                is CameraLockRestoreCoordinator.Outcome.Failed -> {
+                    _statusMessage.value =
+                        "Camera lock could not be restored (${outcome.reason ?: "unconfirmed"}) — re-lock in Calibrate"
                 }
             }
-            _statusMessage.value = "Camera lock restored from calibration"
         }
     }
 
