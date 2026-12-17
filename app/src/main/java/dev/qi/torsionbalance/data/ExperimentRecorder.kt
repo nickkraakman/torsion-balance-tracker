@@ -45,6 +45,11 @@ class ExperimentRecorder(
     val currentExperimentFile: File?
         get() = synchronized(writerLock) { currentFile }
 
+    fun isActiveFile(file: File): Boolean = synchronized(writerLock) {
+        val active = currentFile ?: return false
+        sameFile(active, file)
+    }
+
     fun experimentsDir(): File {
         experimentsDirOverride?.let { return it.apply { mkdirs() } }
         val dir = context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOCUMENTS)
@@ -59,7 +64,7 @@ class ExperimentRecorder(
         camera: CaptureFrameMetadata? = null,
     ): File {
         synchronized(writerLock) {
-            stopInternal(writeSummary = false)
+            stopInternal(writeSummary = true)
             val safeName = experimentName.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "experiment" }
             val stamp = SimpleDateFormat("yyyyMMdd'T'HHmmss", Locale.US).format(Date())
             val file = File(experimentsDir(), "${safeName}_$stamp.csv")
@@ -98,74 +103,78 @@ class ExperimentRecorder(
     private fun stopInternal(writeSummary: Boolean) {
         var summaryForNotes: TriggerRunSummary? = null
         var csvForNotes: File? = null
-        runRecordingTeardown(
-            block = {
-                if (writeSummary && writer != null) {
-                    val stopFrameIndex = if (processedFrameIndex > 0L) {
-                        processedFrameIndex - 1L
-                    } else {
-                        0L
-                    }
-                    if (triggerAccumulator.hasOpenHold()) {
-                        val note = TriggerSummaryFormat.edgeNote(
-                            suspiciousLongHold = triggerAccumulator.isOpenHoldSuspicious(
-                                lastCaptureTimestampMs,
-                            ),
-                            existing = "record_stop",
+        try {
+            runRecordingTeardown(
+                block = {
+                    if (writeSummary && writer != null) {
+                        val stopFrameIndex = if (processedFrameIndex > 0L) {
+                            processedFrameIndex - 1L
+                        } else {
+                            0L
+                        }
+                        if (triggerAccumulator.hasOpenHold()) {
+                            val note = TriggerSummaryFormat.edgeNote(
+                                suspiciousLongHold = triggerAccumulator.isOpenHoldSuspicious(
+                                    lastCaptureTimestampMs,
+                                ),
+                                existing = "record_stop",
+                            )
+                            writer?.write(
+                                ExperimentCsvFormat.eventRow(
+                                    lastCaptureTimestampMs,
+                                    "LED_OFF",
+                                    note,
+                                    stopFrameIndex,
+                                    false,
+                                ),
+                            )
+                            writer?.newLine()
+                        }
+                        val summary = triggerAccumulator.finish(
+                            stopTimestampMs = lastCaptureTimestampMs,
+                            stopFrameIndex = stopFrameIndex,
                         )
-                        writer?.write(
-                            ExperimentCsvFormat.eventRow(
-                                lastCaptureTimestampMs,
-                                "LED_OFF",
-                                note,
-                                stopFrameIndex,
-                                false,
-                            ),
-                        )
-                        writer?.newLine()
+                        TriggerSummaryFormat.summaryEventRows(
+                            summary = summary,
+                            timestampMs = lastCaptureTimestampMs,
+                            frameIndex = stopFrameIndex,
+                        ).forEach { row ->
+                            writer?.write(row)
+                            writer?.newLine()
+                        }
+                        summaryForNotes = summary
+                        csvForNotes = currentFile
                     }
-                    val summary = triggerAccumulator.finish(
-                        stopTimestampMs = lastCaptureTimestampMs,
-                        stopFrameIndex = stopFrameIndex,
-                    )
-                    TriggerSummaryFormat.summaryEventRows(
-                        summary = summary,
-                        timestampMs = lastCaptureTimestampMs,
-                        frameIndex = stopFrameIndex,
-                    ).forEach { row ->
-                        writer?.write(row)
-                        writer?.newLine()
+                },
+                teardown = {
+                    try {
+                        writer?.flush()
+                    } catch (_: Exception) {
+                        // ignore flush errors during teardown
                     }
-                    summaryForNotes = summary
-                    csvForNotes = currentFile
-                }
-            },
-            teardown = {
+                    try {
+                        writer?.close()
+                    } catch (_: Exception) {
+                        // ignore close errors during teardown
+                    }
+                    writer = null
+                    timestampClock.reset()
+                },
+            )
+            // ON edges are written before hold duration is known; stamp notes from the final summary.
+            val summary = summaryForNotes
+            val csv = csvForNotes
+            if (summary != null && csv != null && summary.edges.any { it.suspiciousLongHold }) {
                 try {
-                    writer?.flush()
+                    val lines = csv.readLines()
+                    val annotated = TriggerSummaryFormat.annotateEdgeNotes(lines, summary.edges)
+                    csv.writeText(annotated.joinToString("\n") + "\n")
                 } catch (_: Exception) {
-                    // ignore flush errors during teardown
+                    // Annotation is best-effort; summary rows already record suspicious_long_holds.
                 }
-                try {
-                    writer?.close()
-                } catch (_: Exception) {
-                    // ignore close errors during teardown
-                }
-                writer = null
-                timestampClock.reset()
-            },
-        )
-        // ON edges are written before hold duration is known; stamp notes from the final summary.
-        val summary = summaryForNotes
-        val csv = csvForNotes
-        if (summary != null && csv != null && summary.edges.any { it.suspiciousLongHold }) {
-            try {
-                val lines = csv.readLines()
-                val annotated = TriggerSummaryFormat.annotateEdgeNotes(lines, summary.edges)
-                csv.writeText(annotated.joinToString("\n") + "\n")
-            } catch (_: Exception) {
-                // Annotation is best-effort; summary rows already record suspicious_long_holds.
             }
+        } finally {
+            currentFile = null
         }
     }
 
@@ -301,11 +310,28 @@ class ExperimentRecorder(
     }
 
     fun listExperiments(): List<ExperimentFileInfo> {
+        val active = currentExperimentFile
         return experimentsDir()
-            .listFiles { f -> f.isFile && f.extension == "csv" }
+            .listFiles { f ->
+                f.isFile && f.extension == "csv" && (active == null || !sameFile(active, f))
+            }
             ?.sortedByDescending { it.lastModified() }
             ?.map { file -> summarizeCsv(file) }
             ?: emptyList()
+    }
+
+    /**
+     * Deletes a completed experiment CSV and its legacy sidecar if present.
+     * Refuses to delete the file currently being recorded and returns `false`.
+     */
+    fun deleteExperiment(file: File): Boolean = synchronized(writerLock) {
+        val active = currentFile
+        if (active != null && sameFile(active, file)) {
+            return false
+        }
+        val deleted = file.delete()
+        File(file.parentFile, file.nameWithoutExtension + ".trigger.json").delete()
+        deleted
     }
 
     private fun summarizeCsv(file: File): ExperimentFileInfo {
@@ -331,10 +357,11 @@ class ExperimentRecorder(
     }
 
     fun exportAllZip(): File {
+        val active = currentExperimentFile
         val zipFile = File(experimentsDir(), "torsion_balance_export_${System.currentTimeMillis()}.zip")
         ZipOutputStream(zipFile.outputStream()).use { zos ->
             experimentsDir().listFiles { f ->
-                f.isFile && f.extension == "csv"
+                f.isFile && f.extension == "csv" && (active == null || !sameFile(active, f))
             }?.forEach { file ->
                 zos.putNextEntry(ZipEntry(file.name))
                 file.inputStream().use { it.copyTo(zos) }
@@ -342,6 +369,14 @@ class ExperimentRecorder(
             }
         }
         return zipFile
+    }
+
+    private fun sameFile(a: File, b: File): Boolean {
+        return try {
+            a.canonicalFile == b.canonicalFile
+        } catch (_: Exception) {
+            a.absoluteFile == b.absoluteFile
+        }
     }
 
     private fun flushIfNeeded(force: Boolean = false) {

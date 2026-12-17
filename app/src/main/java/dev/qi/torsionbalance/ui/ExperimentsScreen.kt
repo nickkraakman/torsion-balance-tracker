@@ -66,6 +66,7 @@ fun ExperimentsScreen(
                         Row {
                             Button(
                                 onClick = {
+                                    if (viewModel.isActiveExperimentPath(exp.absolutePath)) return@Button
                                     val csv = java.io.File(exp.absolutePath)
                                     val authority = "${context.packageName}.fileprovider"
                                     val uri = FileProvider.getUriForFile(context, authority, csv)

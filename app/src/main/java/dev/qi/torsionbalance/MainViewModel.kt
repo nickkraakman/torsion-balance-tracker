@@ -15,6 +15,7 @@ import dev.qi.torsionbalance.data.CalibrationValidation
 import dev.qi.torsionbalance.data.ExperimentCsvFormat
 import dev.qi.torsionbalance.data.ExperimentFileInfo
 import dev.qi.torsionbalance.data.ExperimentRecorder
+import dev.qi.torsionbalance.data.RecordingLifecycleController
 import dev.qi.torsionbalance.data.RecordingSessionConfig
 import dev.qi.torsionbalance.data.TriggerRunAccumulator
 import dev.qi.torsionbalance.vision.FlashDetector
@@ -117,6 +118,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     @Volatile
     private var activeRecordingConfig: RecordingSessionConfig? = null
+
+    private val recordingLifecycle = RecordingLifecycleController(
+        isRecorderActive = { recorder.isRecording || activeRecordingConfig != null },
+        stopRecorder = { recorder.stop() },
+        onAfterStop = {
+            activeRecordingConfig = null
+            applyLiveCalibrationToDetectors(_calibration.value)
+        },
+    )
 
     /** ElapsedRealtime when the live LED last transitioned to ON (null when off). */
     private var ledOnSinceElapsedMs: Long? = null
@@ -378,16 +388,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startCalibration() {
+        transitionToNonRecordingMode(AppMode.CALIBRATE)
         tracker.reset()
         trackerRestoredFromStore = false
         signNudgeDetector = null
         _calibration.value = calibrationTransaction.begin()
-        _appMode.value = AppMode.CALIBRATE
         _calibrationStep.value = CalibrationStep.TAP_ARM
         _tracking.value = null
         clearScaleOverlay()
         resetMaxDeflection()
         _statusMessage.value = "Tap the arm marker on the preview"
+    }
+
+    private fun transitionToNonRecordingMode(targetMode: AppMode, refreshList: Boolean = true): Boolean {
+        val stopped = recordingLifecycle.ensureClosedForMode(_appMode.value, targetMode)
+        _appMode.value = targetMode
+        if (stopped && refreshList) {
+            refreshExperiments()
+        }
+        return stopped
     }
 
     private suspend fun updateCalibrationField(transform: (CalibrationState) -> CalibrationState) {
@@ -408,7 +427,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 finalTransform(current).also { updated = it }
             }
             _calibrationStep.value = CalibrationStep.DONE
-            _appMode.value = AppMode.LIVE
+            transitionToNonRecordingMode(AppMode.LIVE)
             _statusMessage.value = successMessage(updated)
             return
         }
@@ -424,7 +443,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _calibration.value = calibrationTransaction.markCommitted(saved)
                 _calibrationStep.value = CalibrationStep.DONE
-                _appMode.value = AppMode.LIVE
+                transitionToNonRecordingMode(AppMode.LIVE)
                 _statusMessage.value = successMessage(saved)
             }
         }
@@ -701,6 +720,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun recalibrateDirection() {
         viewModelScope.launch {
+            transitionToNonRecordingMode(AppMode.CALIBRATE)
             calibrationStore.update { it.copy(signConfigured = false) }
             _signSource.value = SignSource.NONE
             beginSignNudge(prompt = "Nudge the arm to the right (this sets the + direction)")
@@ -708,8 +728,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun beginSignNudge(prompt: String) {
+        transitionToNonRecordingMode(AppMode.CALIBRATE)
         signNudgeDetector = SignNudgeDetector()
-        _appMode.value = AppMode.CALIBRATE
         _calibrationStep.value = CalibrationStep.SET_SIGN_NUDGE
         _statusMessage.value = prompt
     }
@@ -845,13 +865,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _recordingSampleCount.value = 0
         _recordingElapsedMs.value = 0L
         _statusMessage.value = "Recording: $name"
+        refreshExperiments()
     }
 
     fun stopRecording() {
-        recorder.stop()
-        activeRecordingConfig = null
-        applyLiveCalibrationToDetectors(_calibration.value)
-        _appMode.value = AppMode.LIVE
+        transitionToNonRecordingMode(AppMode.LIVE, refreshList = false)
         refreshExperiments()
         _statusMessage.value = "Recording stopped"
     }
@@ -897,12 +915,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun isActiveExperimentPath(path: String): Boolean =
+        recorder.isActiveFile(java.io.File(path))
+
     fun deleteExperiment(path: String) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                val csv = java.io.File(path)
-                csv.delete()
-                java.io.File(csv.parentFile, csv.nameWithoutExtension + ".trigger.json").delete()
+            val file = java.io.File(path)
+            val deleted = withContext(Dispatchers.IO) {
+                recorder.deleteExperiment(file)
+            }
+            if (!deleted && recorder.isActiveFile(file)) {
+                _statusMessage.value = "Cannot delete an active recording — stop recording first"
             }
             refreshExperiments()
         }
@@ -980,6 +1003,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetCalibration() {
         viewModelScope.launch {
+            transitionToNonRecordingMode(AppMode.LIVE)
             calibrationTransaction.cancel()
             calibrationStore.reset()
             cameraController.unlock()
@@ -988,7 +1012,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             signNudgeDetector = null
             _signSource.value = SignSource.NONE
             _calibrationStep.value = CalibrationStep.TAP_ARM
-            _appMode.value = AppMode.LIVE
             _tracking.value = null
             clearScaleOverlay()
             resetMaxDeflection()
@@ -1076,13 +1099,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        cameraController.shutdown()
+        recordingLifecycle.onCleared()
         tracker.release()
         synchronized(grayLock) {
             lastGray?.release()
             lastGray = null
         }
         _loupe.value = null
-        cameraController.shutdown()
         super.onCleared()
     }
 
