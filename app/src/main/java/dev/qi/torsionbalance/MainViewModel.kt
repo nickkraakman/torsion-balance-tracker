@@ -122,7 +122,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val recordingLifecycle = RecordingLifecycleController(
         isRecorderActive = { recorder.isRecording || activeRecordingConfig != null },
         stopRecorder = { recorder.stop() },
-        onAfterStop = {
+        onPrepareStop = {
             activeRecordingConfig = null
             applyLiveCalibrationToDetectors(_calibration.value)
         },
@@ -164,7 +164,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun isRecordingActive(): Boolean =
-        _appMode.value == AppMode.RECORDING || recorder.isRecording || activeRecordingConfig != null
+        _appMode.value == AppMode.RECORDING ||
+            recorder.isRecording ||
+            activeRecordingConfig != null ||
+            recordingLifecycle.isStopping
 
     private fun rejectIfRecording(): Boolean {
         if (!isRecordingActive()) return false
@@ -388,7 +391,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startCalibration() {
-        transitionToNonRecordingMode(AppMode.CALIBRATE)
+        val wasRecording = _appMode.value == AppMode.RECORDING || recorder.isRecording || activeRecordingConfig != null
+        _appMode.value = AppMode.CALIBRATE
+        if (wasRecording) {
+            activeRecordingConfig = null
+            viewModelScope.launch {
+                recordingLifecycle.ensureClosedForModeAsync(AppMode.RECORDING, AppMode.CALIBRATE)
+                refreshExperiments()
+            }
+        }
         tracker.reset()
         trackerRestoredFromStore = false
         signNudgeDetector = null
@@ -400,9 +411,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _statusMessage.value = "Tap the arm marker on the preview"
     }
 
-    private fun transitionToNonRecordingMode(targetMode: AppMode, refreshList: Boolean = true): Boolean {
-        val stopped = recordingLifecycle.ensureClosedForMode(_appMode.value, targetMode)
+    private suspend fun transitionToNonRecordingModeAsync(
+        targetMode: AppMode,
+        refreshList: Boolean = true,
+    ): Boolean {
+        val current = _appMode.value
         _appMode.value = targetMode
+        val stopped = recordingLifecycle.ensureClosedForModeAsync(current, targetMode)
         if (stopped && refreshList) {
             refreshExperiments()
         }
@@ -427,7 +442,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 finalTransform(current).also { updated = it }
             }
             _calibrationStep.value = CalibrationStep.DONE
-            transitionToNonRecordingMode(AppMode.LIVE)
+            transitionToNonRecordingModeAsync(AppMode.LIVE)
             _statusMessage.value = successMessage(updated)
             return
         }
@@ -443,7 +458,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _calibration.value = calibrationTransaction.markCommitted(saved)
                 _calibrationStep.value = CalibrationStep.DONE
-                transitionToNonRecordingMode(AppMode.LIVE)
+                transitionToNonRecordingModeAsync(AppMode.LIVE)
                 _statusMessage.value = successMessage(saved)
             }
         }
@@ -720,7 +735,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun recalibrateDirection() {
         viewModelScope.launch {
-            transitionToNonRecordingMode(AppMode.CALIBRATE)
+            transitionToNonRecordingModeAsync(AppMode.CALIBRATE)
             calibrationStore.update { it.copy(signConfigured = false) }
             _signSource.value = SignSource.NONE
             beginSignNudge(prompt = "Nudge the arm to the right (this sets the + direction)")
@@ -728,7 +743,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun beginSignNudge(prompt: String) {
-        transitionToNonRecordingMode(AppMode.CALIBRATE)
+        val wasRecording = _appMode.value == AppMode.RECORDING || recorder.isRecording || activeRecordingConfig != null
+        _appMode.value = AppMode.CALIBRATE
+        if (wasRecording) {
+            activeRecordingConfig = null
+            viewModelScope.launch {
+                recordingLifecycle.ensureClosedForModeAsync(AppMode.RECORDING, AppMode.CALIBRATE)
+                refreshExperiments()
+            }
+        }
         signNudgeDetector = SignNudgeDetector()
         _calibrationStep.value = CalibrationStep.SET_SIGN_NUDGE
         _statusMessage.value = prompt
@@ -833,6 +856,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startRecording(name: String) {
+        if (recordingLifecycle.isStopping) {
+            _statusMessage.value = "Finalizing previous recording — please wait"
+            return
+        }
         val cal = _calibration.value
         when (val check = CalibrationValidation.validateForRecording(cal)) {
             is CalibrationValidation.RecordingCheck.Invalid -> {
@@ -869,9 +896,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopRecording() {
-        transitionToNonRecordingMode(AppMode.LIVE, refreshList = false)
-        refreshExperiments()
-        _statusMessage.value = "Recording stopped"
+        if (recordingLifecycle.isStopping) return
+        val wasRecording = _appMode.value == AppMode.RECORDING ||
+            recorder.isRecording ||
+            activeRecordingConfig != null
+        _appMode.value = AppMode.LIVE
+        if (!wasRecording) return
+        _statusMessage.value = "Stopping recording…"
+        viewModelScope.launch {
+            val stopped = recordingLifecycle.ensureClosedForModeAsync(AppMode.RECORDING, AppMode.LIVE)
+            if (stopped) {
+                refreshExperiments()
+                _statusMessage.value = "Recording stopped"
+            }
+        }
     }
 
     fun markEvent(note: String = "") {
@@ -1003,7 +1041,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetCalibration() {
         viewModelScope.launch {
-            transitionToNonRecordingMode(AppMode.LIVE)
+            transitionToNonRecordingModeAsync(AppMode.LIVE)
             calibrationTransaction.cancel()
             calibrationStore.reset()
             cameraController.unlock()

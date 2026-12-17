@@ -5,9 +5,17 @@ import dev.qi.torsionbalance.CaptureFrameMetadata
 import dev.qi.torsionbalance.SignSource
 import dev.qi.torsionbalance.TrackingResult
 import dev.qi.torsionbalance.vision.LedEdge
+import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.FileWriter
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -26,9 +34,14 @@ class ExperimentRecorder(
     }
 
     private val writerLock = Any()
+    private val activeFileLock = Any()
+    private val finalizeLock = Any()
 
+    @Volatile
+    private var recordingOpen: Boolean = false
     private var writer: BufferedWriter? = null
     private var currentFile: File? = null
+    private var finalizingFile: File? = null
     private var sampleCount: Int = 0
     private var lastFlushMs: Long = 0L
     private var markCounter: Int = 0
@@ -40,14 +53,16 @@ class ExperimentRecorder(
     private var lockWatch = CameraLockWatch()
 
     val isRecording: Boolean
-        get() = synchronized(writerLock) { writer != null }
+        get() = recordingOpen
 
     val currentExperimentFile: File?
-        get() = synchronized(writerLock) { currentFile }
+        get() = synchronized(activeFileLock) { currentFile ?: finalizingFile }
 
-    fun isActiveFile(file: File): Boolean = synchronized(writerLock) {
-        val active = currentFile ?: return false
-        sameFile(active, file)
+    fun isActiveFile(file: File): Boolean = synchronized(activeFileLock) {
+        val active = currentFile
+        val finalizing = finalizingFile
+        (active != null && sameFile(active, file)) ||
+            (finalizing != null && sameFile(finalizing, file))
     }
 
     fun experimentsDir(): File {
@@ -63,47 +78,55 @@ class ExperimentRecorder(
         signSource: SignSource = SignSource.SAVED,
         camera: CaptureFrameMetadata? = null,
     ): File {
-        synchronized(writerLock) {
+        synchronized(finalizeLock) {
             stopInternal(writeSummary = true)
-            val safeName = experimentName.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "experiment" }
-            val stamp = SimpleDateFormat("yyyyMMdd'T'HHmmss", Locale.US).format(Date())
-            val file = File(experimentsDir(), "${safeName}_$stamp.csv")
-            sampleCount = 0
-            markCounter = 0
-            processedFrameIndex = 0L
-            timestampClock.reset()
-            lastCaptureTimestampMs = 0L
-            lastLedOn = null
-            triggerAccumulator = TriggerRunAccumulator()
-            lockWatch = CameraLockWatch(camera)
-            lastFlushMs = System.currentTimeMillis()
-            currentFile = file
-            writer = BufferedWriter(FileWriter(file), 32 * 1024).also { w ->
-                ExperimentCsvFormat.metadataLines(signMultiplier, signSource, camera).forEach { line ->
-                    w.write(line)
+            synchronized(writerLock) {
+                val safeName = experimentName.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "experiment" }
+                val stamp = SimpleDateFormat("yyyyMMdd'T'HHmmss", Locale.US).format(Date())
+                val file = File(experimentsDir(), "${safeName}_$stamp.csv")
+                sampleCount = 0
+                markCounter = 0
+                processedFrameIndex = 0L
+                timestampClock.reset()
+                lastCaptureTimestampMs = 0L
+                lastLedOn = null
+                triggerAccumulator = TriggerRunAccumulator()
+                lockWatch = CameraLockWatch(camera)
+                lastFlushMs = System.currentTimeMillis()
+                synchronized(activeFileLock) {
+                    currentFile = file
+                }
+                writer = BufferedWriter(FileWriter(file), 32 * 1024).also { w ->
+                    ExperimentCsvFormat.metadataLines(signMultiplier, signSource, camera).forEach { line ->
+                        w.write(line)
+                        w.newLine()
+                    }
+                    w.write(ExperimentCsvFormat.HEADER)
                     w.newLine()
                 }
-                w.write(ExperimentCsvFormat.HEADER)
-                w.newLine()
+                recordingOpen = true
+                return file
             }
-            return file
         }
     }
 
     fun stop() {
-        synchronized(writerLock) {
+        synchronized(finalizeLock) {
             stopInternal(writeSummary = true)
         }
     }
 
     /**
      * Closes the recording. Summary failures must not leave [writer] open
-     * or [isRecording] stuck true.
+     * or [isRecording] stuck true. Any post-close suspicious-hold annotation
+     * streams through a sibling temp file and atomic rename outside [writerLock]
+     * so analysis frames are not blocked and the original CSV is never truncated.
      */
     private fun stopInternal(writeSummary: Boolean) {
         var summaryForNotes: TriggerRunSummary? = null
         var csvForNotes: File? = null
-        try {
+        synchronized(writerLock) {
+            val fileBeingClosed = synchronized(activeFileLock) { currentFile }
             runRecordingTeardown(
                 block = {
                     if (writeSummary && writer != null) {
@@ -143,7 +166,7 @@ class ExperimentRecorder(
                             writer?.newLine()
                         }
                         summaryForNotes = summary
-                        csvForNotes = currentFile
+                        csvForNotes = fileBeingClosed
                     }
                 },
                 teardown = {
@@ -158,23 +181,31 @@ class ExperimentRecorder(
                         // ignore close errors during teardown
                     }
                     writer = null
+                    recordingOpen = false
                     timestampClock.reset()
+                    synchronized(activeFileLock) {
+                        finalizingFile = csvForNotes
+                        currentFile = null
+                    }
                 },
             )
-            // ON edges are written before hold duration is known; stamp notes from the final summary.
+        }
+        // ON edges are written before hold duration is known; stream-annotate via temp file + atomic rename.
+        try {
             val summary = summaryForNotes
             val csv = csvForNotes
             if (summary != null && csv != null && summary.edges.any { it.suspiciousLongHold }) {
                 try {
-                    val lines = csv.readLines()
-                    val annotated = TriggerSummaryFormat.annotateEdgeNotes(lines, summary.edges)
-                    csv.writeText(annotated.joinToString("\n") + "\n")
+                    rewriteCsvWithSuspiciousNotesAtomically(csv, summary.edges)
                 } catch (_: Exception) {
-                    // Annotation is best-effort; summary rows already record suspicious_long_holds.
+                    // Annotation is best-effort; original CSV remains intact and summary rows
+                    // already record suspicious_long_holds.
                 }
             }
         } finally {
-            currentFile = null
+            synchronized(activeFileLock) {
+                finalizingFile = null
+            }
         }
     }
 
@@ -310,10 +341,9 @@ class ExperimentRecorder(
     }
 
     fun listExperiments(): List<ExperimentFileInfo> {
-        val active = currentExperimentFile
         return experimentsDir()
             .listFiles { f ->
-                f.isFile && f.extension == "csv" && (active == null || !sameFile(active, f))
+                f.isFile && f.extension == "csv" && !isActiveFile(f)
             }
             ?.sortedByDescending { it.lastModified() }
             ?.map { file -> summarizeCsv(file) }
@@ -322,11 +352,14 @@ class ExperimentRecorder(
 
     /**
      * Deletes a completed experiment CSV and its legacy sidecar if present.
-     * Refuses to delete the file currently being recorded and returns `false`.
+     * Refuses to delete the file currently being recorded or finalized and returns `false`.
      */
-    fun deleteExperiment(file: File): Boolean = synchronized(writerLock) {
+    fun deleteExperiment(file: File): Boolean = synchronized(activeFileLock) {
         val active = currentFile
-        if (active != null && sameFile(active, file)) {
+        val finalizing = finalizingFile
+        if ((active != null && sameFile(active, file)) ||
+            (finalizing != null && sameFile(finalizing, file))
+        ) {
             return false
         }
         val deleted = file.delete()
@@ -357,11 +390,10 @@ class ExperimentRecorder(
     }
 
     fun exportAllZip(): File {
-        val active = currentExperimentFile
         val zipFile = File(experimentsDir(), "torsion_balance_export_${System.currentTimeMillis()}.zip")
         ZipOutputStream(zipFile.outputStream()).use { zos ->
             experimentsDir().listFiles { f ->
-                f.isFile && f.extension == "csv" && (active == null || !sameFile(active, f))
+                f.isFile && f.extension == "csv" && !isActiveFile(f)
             }?.forEach { file ->
                 zos.putNextEntry(ZipEntry(file.name))
                 file.inputStream().use { it.copyTo(zos) }
@@ -416,5 +448,72 @@ internal inline fun <T> runRecordingTeardown(
         Result.failure(t)
     } finally {
         teardown()
+    }
+}
+
+/**
+ * Streams [csv] line-by-line into a sibling temporary file, annotating any suspicious LED edge
+ * rows in O(1) memory, flushes/syncs the temporary file, and atomically replaces [csv].
+ *
+ * On any error the original [csv] is left untouched and the temporary file is removed.
+ * Package-visible for unit tests (including fault-injection tests).
+ */
+internal fun rewriteCsvWithSuspiciousNotesAtomically(
+    csv: File,
+    edges: List<LedEdgeRecord>,
+    lineWriterHook: ((lineIndex: Long, line: String) -> Unit)? = null,
+): Boolean {
+    val suspicious = TriggerSummaryFormat.suspiciousEdgeIndex(edges)
+    if (suspicious.isEmpty()) return false
+    val parent = csv.parentFile ?: File(".")
+    val temp = File.createTempFile(".${csv.nameWithoutExtension}_annotate_", ".tmp", parent)
+    var moved = false
+    try {
+        BufferedReader(InputStreamReader(FileInputStream(csv), Charsets.UTF_8), 64 * 1024).use { reader ->
+            FileOutputStream(temp).use { fos ->
+                BufferedWriter(OutputStreamWriter(fos, Charsets.UTF_8), 64 * 1024).use { writer ->
+                    var lineIndex = 0L
+                    var line = reader.readLine()
+                    while (line != null) {
+                        val outLine = TriggerSummaryFormat.annotateEdgeLine(line, suspicious)
+                        lineWriterHook?.invoke(lineIndex, outLine)
+                        writer.write(outLine)
+                        writer.write('\n'.code)
+                        lineIndex++
+                        line = reader.readLine()
+                    }
+                    writer.flush()
+                    try {
+                        fos.fd.sync()
+                    } catch (_: Exception) {
+                        // Best-effort sync; some filesystems do not support fsync.
+                    }
+                }
+            }
+        }
+        moveFileAtomically(temp, csv)
+        moved = true
+        return true
+    } finally {
+        if (!moved && temp.exists()) {
+            temp.delete()
+        }
+    }
+}
+
+private fun moveFileAtomically(source: File, target: File) {
+    try {
+        Files.move(
+            source.toPath(),
+            target.toPath(),
+            StandardCopyOption.REPLACE_EXISTING,
+            StandardCopyOption.ATOMIC_MOVE,
+        )
+    } catch (_: AtomicMoveNotSupportedException) {
+        Files.move(
+            source.toPath(),
+            target.toPath(),
+            StandardCopyOption.REPLACE_EXISTING,
+        )
     }
 }

@@ -243,30 +243,45 @@ object TriggerSummaryFormat {
         return if (base.isEmpty()) "suspicious_long_hold=true" else "$base suspicious_long_hold=true"
     }
 
+    /** Set of `(timestampMs, frameIndex, on)` keys for all suspicious edges. */
+    fun suspiciousEdgeIndex(edges: List<LedEdgeRecord>): Set<Triple<Long, Long, Boolean>> =
+        edges.asSequence()
+            .filter { it.suspiciousLongHold }
+            .map { Triple(it.timestampMs, it.frameIndex, it.on) }
+            .toSet()
+
+    /**
+     * Annotates a single CSV line in O(1) memory if it matches a key in [suspicious].
+     * Ordinary sample rows return immediately without splitting.
+     */
+    fun annotateEdgeLine(line: String, suspicious: Set<Triple<Long, Long, Boolean>>): String {
+        if (suspicious.isEmpty() || line.startsWith("#")) return line
+        if (!line.contains(",event,") || (!line.contains(",LED_ON,") && !line.contains(",LED_OFF,"))) {
+            return line
+        }
+        val cols = line.split(",").toMutableList()
+        if (cols.size < ExperimentCsvFormat.COLUMN_COUNT) return line
+        if (cols[1] != "event") return line
+        val on = when (cols[9]) {
+            "LED_ON" -> true
+            "LED_OFF" -> false
+            else -> return line
+        }
+        val ts = cols[0].toLongOrNull() ?: return line
+        val frame = cols[11].toLongOrNull() ?: return line
+        if (Triple(ts, frame, on) !in suspicious) return line
+        cols[10] = edgeNote(true, cols[10])
+        return cols.joinToString(",")
+    }
+
     /**
      * Ensures LED_ON / LED_OFF rows carry `suspicious_long_hold=true` when [edges] say so.
      * ON edges are often written before hold duration is known; call this after [TriggerRunAccumulator.finish].
      */
     fun annotateEdgeNotes(lines: List<String>, edges: List<LedEdgeRecord>): List<String> {
-        if (edges.none { it.suspiciousLongHold }) return lines
-        val suspicious = edges.filter { it.suspiciousLongHold }
-            .associateBy { Triple(it.timestampMs, it.frameIndex, it.on) }
-        return lines.map { line ->
-            if (line.startsWith("#")) return@map line
-            val cols = line.split(",").toMutableList()
-            if (cols.size < ExperimentCsvFormat.COLUMN_COUNT) return@map line
-            if (cols[1] != "event") return@map line
-            val on = when (cols[9]) {
-                "LED_ON" -> true
-                "LED_OFF" -> false
-                else -> return@map line
-            }
-            val ts = cols[0].toLongOrNull() ?: return@map line
-            val frame = cols[11].toLongOrNull() ?: return@map line
-            if (suspicious[Triple(ts, frame, on)] == null) return@map line
-            cols[10] = edgeNote(true, cols[10])
-            cols.joinToString(",")
-        }
+        val suspicious = suspiciousEdgeIndex(edges)
+        if (suspicious.isEmpty()) return lines
+        return lines.map { line -> annotateEdgeLine(line, suspicious) }
     }
 
     private fun fmt(v: Double) = String.format(Locale.US, "%.3f", v)
