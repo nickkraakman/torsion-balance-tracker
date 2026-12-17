@@ -443,6 +443,62 @@ class MarkerTrackerTest {
         assertEquals((armX + 70.0).toFloat(), re2.arm.x, 1.5f)
     }
 
+    /**
+     * Regression for C3 / H11: a 3 mm dot vs 5 mm dot differ by ~2.78x in area (outside 0.5x..2x).
+     * Tuning blob-area bounds per marker allows both combinations to track cleanly.
+     */
+    @Test
+    fun differentSizedArmAndReferenceDots_trackedWithPerMarkerAreaBounds() {
+        for ((armRadius, refRadius) in listOf(6 to 10, 10 to 6)) {
+            val localTracker = MarkerTracker(
+                config = MarkerTrackLogic.Config(
+                    lostFrameThreshold = 10,
+                    armJumpMaxPx = 20f,
+                    refJumpMaxPx = 3f,
+                ),
+            )
+            try {
+                val frame = brightFrame()
+                Imgproc.circle(frame, Point(400.0, 200.0), armRadius, Scalar(20.0), -1)
+                Imgproc.circle(frame, Point(200.0, 200.0), refRadius, Scalar(20.0), -1)
+
+                val armBounds = localTracker.autoTuneAreaFromTap(frame, 400f, 200f)!!
+                val refBounds = localTracker.autoTuneAreaFromTap(frame, 200f, 200f)!!
+                val armArea = localTracker.measureAreaAt(frame, 400f, 200f)!!
+                val refArea = localTracker.measureAreaAt(frame, 200f, 200f)!!
+
+                // Sanity: the old bug applied armBounds to the reference, which excludes refArea.
+                assertTrue(
+                    "expected refArea=$refArea outside armBounds=$armBounds for ($armRadius,$refRadius)",
+                    refArea < armBounds.first || refArea > armBounds.second,
+                )
+
+                localTracker.seedArm(400f, 200f, expectedArea = armArea)
+                localTracker.seedReference(200f, 200f, expectedArea = refArea)
+
+                repeat(5) { i ->
+                    val r = localTracker.processFrame(
+                        gray = frame,
+                        mmPerPixel = 0.1,
+                        zeroXRelPx = 200.0,
+                        signMultiplier = 1.0,
+                        armLengthMm = 100.0,
+                        blobAreaMin = armBounds.first,
+                        blobAreaMax = armBounds.second,
+                        timestampMs = i * 33L,
+                        refBlobAreaMin = refBounds.first,
+                        refBlobAreaMax = refBounds.second,
+                    )
+                    assertEquals("r=($armRadius,$refRadius) frame=$i", TrackingFlags.OK, r.flags)
+                    assertTrue("r=($armRadius,$refRadius) arm found", r.arm.found)
+                    assertTrue("r=($armRadius,$refRadius) ref found", r.reference.found)
+                }
+            } finally {
+                localTracker.release()
+            }
+        }
+    }
+
     private fun process(gray: Mat) = tracker.processFrame(
         gray = gray,
         mmPerPixel = 0.1,

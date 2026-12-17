@@ -241,4 +241,31 @@ class CalibrationPreferencesTest {
             }
         }
     }
+
+    @Test
+    fun perMarkerBlobAreaLimits_roundTripIndependently_andLegacyPrefsDefaultBroadly() {
+        val original = CalibrationState(
+            blobAreaMin = 50.0,
+            blobAreaMax = 200.0,
+            refBlobAreaMin = 160.0,
+            refBlobAreaMax = 640.0,
+        )
+        val roundTripped = CalibrationPreferences.stateFromMap(CalibrationPreferences.toMap(original))
+        assertEquals(50.0, roundTripped.blobAreaMin, 0.0)
+        assertEquals(200.0, roundTripped.blobAreaMax, 0.0)
+        assertEquals(160.0, roundTripped.refBlobAreaMin, 0.0)
+        assertEquals(640.0, roundTripped.refBlobAreaMax, 0.0)
+
+        // Legacy prefs with only arm blob_area_min/max must not restrict the reference dot.
+        val legacy = CalibrationPreferences.stateFromMap(
+            mapOf(
+                CalibrationPreferences.Keys.BLOB_AREA_MIN to 50.0,
+                CalibrationPreferences.Keys.BLOB_AREA_MAX to 200.0,
+            ),
+        )
+        assertEquals(50.0, legacy.blobAreaMin, 0.0)
+        assertEquals(200.0, legacy.blobAreaMax, 0.0)
+        assertEquals(20.0, legacy.refBlobAreaMin, 0.0)
+        assertEquals(8000.0, legacy.refBlobAreaMax, 0.0)
+    }
 }

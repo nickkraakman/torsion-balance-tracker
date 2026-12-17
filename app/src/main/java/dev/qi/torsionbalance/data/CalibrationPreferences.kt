@@ -23,6 +23,8 @@ object CalibrationPreferences {
         const val REF_SEED_Y = "ref_seed_y"
         const val BLOB_AREA_MIN = "blob_area_min"
         const val BLOB_AREA_MAX = "blob_area_max"
+        const val REF_BLOB_AREA_MIN = "ref_blob_area_min"
+        const val REF_BLOB_AREA_MAX = "ref_blob_area_max"
         const val CAMERA_LOCKED = "camera_locked"
         const val EXPOSURE_TIME_NS = "exposure_time_ns"
         const val ISO_SENSITIVITY = "iso_sensitivity"
@@ -60,8 +62,10 @@ object CalibrationPreferences {
             armSeedY = prefs.floatOr(Keys.ARM_SEED_Y, 0f),
             refSeedX = prefs.floatOr(Keys.REF_SEED_X, 0f),
             refSeedY = prefs.floatOr(Keys.REF_SEED_Y, 0f),
-            blobAreaMin = prefs.doubleOr(Keys.BLOB_AREA_MIN, 20.0),
-            blobAreaMax = prefs.doubleOr(Keys.BLOB_AREA_MAX, 8000.0),
+            blobAreaMin = prefs.doubleOr(Keys.BLOB_AREA_MIN, 20.0).takeIf { it.isFinite() && it > 0.0 } ?: 20.0,
+            blobAreaMax = prefs.doubleOr(Keys.BLOB_AREA_MAX, 8000.0).takeIf { it.isFinite() && it > 0.0 } ?: 8000.0,
+            refBlobAreaMin = prefs.doubleOr(Keys.REF_BLOB_AREA_MIN, 20.0).takeIf { it.isFinite() && it > 0.0 } ?: 20.0,
+            refBlobAreaMax = prefs.doubleOr(Keys.REF_BLOB_AREA_MAX, 8000.0).takeIf { it.isFinite() && it > 0.0 } ?: 8000.0,
             cameraLocked = prefs.booleanOr(Keys.CAMERA_LOCKED, false),
             exposureTimeNs = prefs.longOr(Keys.EXPOSURE_TIME_NS, 0L),
             isoSensitivity = prefs.intOr(Keys.ISO_SENSITIVITY, 0),
@@ -111,6 +115,8 @@ object CalibrationPreferences {
             Keys.REF_SEED_Y to state.refSeedY,
             Keys.BLOB_AREA_MIN to state.blobAreaMin,
             Keys.BLOB_AREA_MAX to state.blobAreaMax,
+            Keys.REF_BLOB_AREA_MIN to state.refBlobAreaMin,
+            Keys.REF_BLOB_AREA_MAX to state.refBlobAreaMax,
             Keys.CAMERA_LOCKED to state.cameraLocked,
             Keys.EXPOSURE_TIME_NS to state.exposureTimeNs,
             Keys.ISO_SENSITIVITY to state.isoSensitivity,

@@ -131,6 +131,8 @@ class MarkerTracker(
         blobAreaMin: Double,
         blobAreaMax: Double,
         timestampMs: Long,
+        refBlobAreaMin: Double = blobAreaMin,
+        refBlobAreaMax: Double = blobAreaMax,
     ): TrackingResult {
         val frameMean = Core.mean(gray).`val`[0]
         // A sudden whole-frame brightness step: hold the sample, keep the gates tight, and
@@ -148,8 +150,8 @@ class MarkerTracker(
                 gray = gray,
                 centerX = refCenterX,
                 centerY = refCenterY,
-                blobAreaMin = blobAreaMin,
-                blobAreaMax = blobAreaMax,
+                blobAreaMin = refBlobAreaMin,
+                blobAreaMax = refBlobAreaMax,
                 expectedArea = expectedRefArea,
                 allowedJumpPx = refAllowed,
                 roiHalf = MarkerTrackLogic.roiHalfSize(

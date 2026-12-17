@@ -215,6 +215,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             blobAreaMin = cal.blobAreaMin,
             blobAreaMax = cal.blobAreaMax,
             timestampMs = timestampMs,
+            refBlobAreaMin = cal.refBlobAreaMin,
+            refBlobAreaMax = cal.refBlobAreaMax,
         )
 
         gray.release()
@@ -450,13 +452,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun handleTapReference(tapX: Float, tapY: Float) {
         val gray = borrowGrayClone()
+        val tunedRef = gray?.let { tracker.autoTuneAreaFromTap(it, tapX, tapY) }
         val det = gray?.let { tracker.detectAtPoint(it, tapX, tapY) }
-        val area = if (det != null && det.found) gray?.let { tracker.measureAreaAt(it, det.x, det.y) } else null
+        val area = if (det != null && det.found && gray != null) {
+            tracker.measureAreaAt(gray, det.x, det.y)
+        } else {
+            null
+        }
         gray?.release()
         val x = det?.x ?: tapX
         val y = det?.y ?: tapY
         tracker.seedReference(x, y, area)
-        calibrationStore.update { it.copy(refSeedX = x, refSeedY = y) }
+        calibrationStore.update {
+            it.copy(
+                refSeedX = x,
+                refSeedY = y,
+                refBlobAreaMin = tunedRef?.first ?: it.refBlobAreaMin,
+                refBlobAreaMax = tunedRef?.second ?: it.refBlobAreaMax,
+            )
+        }
         _calibrationStep.value = CalibrationStep.SET_SCALE_FIRST_POINT
         _statusMessage.value =
             "Enter known distance (mm), then press and drag to first scale point, release to set"
@@ -541,9 +555,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun retuneBlobAreasAfterLock() {
         val cal = _calibration.value
         val gray = borrowGrayClone() ?: return
-        val tuned = tracker.autoTuneAreaFromTap(gray, cal.armSeedX, cal.armSeedY)
-        if (tuned != null) {
-            calibrationStore.update { it.copy(blobAreaMin = tuned.first, blobAreaMax = tuned.second) }
+        val tunedArm = tracker.autoTuneAreaFromTap(gray, cal.armSeedX, cal.armSeedY)
+        val tunedRef = tracker.autoTuneAreaFromTap(gray, cal.refSeedX, cal.refSeedY)
+        if (tunedArm != null || tunedRef != null) {
+            calibrationStore.update {
+                it.copy(
+                    blobAreaMin = tunedArm?.first ?: it.blobAreaMin,
+                    blobAreaMax = tunedArm?.second ?: it.blobAreaMax,
+                    refBlobAreaMin = tunedRef?.first ?: it.refBlobAreaMin,
+                    refBlobAreaMax = tunedRef?.second ?: it.refBlobAreaMax,
+                )
+            }
         }
         seedTrackerFromCalibration(cal, gray)
         gray.release()
@@ -786,8 +808,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateBlobAreas(min: Double, max: Double) {
+        if (!min.isFinite() || !max.isFinite() || min <= 0.0 || max <= 0.0) return
+        val lo = minOf(min, max)
+        val hi = maxOf(min, max)
         viewModelScope.launch {
-            calibrationStore.update { it.copy(blobAreaMin = min, blobAreaMax = max) }
+            calibrationStore.update {
+                it.copy(
+                    blobAreaMin = lo,
+                    blobAreaMax = hi,
+                    refBlobAreaMin = lo,
+                    refBlobAreaMax = hi,
+                )
+            }
         }
     }
 
