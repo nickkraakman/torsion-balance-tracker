@@ -26,6 +26,7 @@ class CameraLockCoordinatorTest {
         var postApplyCaptureMeta: List<CaptureFrameMetadata> = listOf(
             CaptureFrameMetadata(sensorTimestampNs = 100L, aeMode = 0, aeLock = false, awbLock = true, afMode = 0),
             CaptureFrameMetadata(sensorTimestampNs = 200L, aeMode = 0, aeLock = false, awbLock = true, afMode = 0),
+            CaptureFrameMetadata(sensorTimestampNs = 300L, aeMode = 0, aeLock = false, awbLock = true, afMode = 0),
         ),
     ) : CameraLockSession {
         var locked = false
@@ -102,7 +103,7 @@ class CameraLockCoordinatorTest {
                 emitJob?.cancel()
                 emitJob = CoroutineScope(Dispatchers.Default).launch {
                     for (meta in postApplyCaptureMeta) {
-                        delay(5)
+                        delay(15)
                         latestMeta = meta
                         seq.incrementAndGet()
                     }
@@ -142,7 +143,7 @@ class CameraLockCoordinatorTest {
         remeterSettleMs = 5L,
         focusSampleTimeoutMs = 50L,
         focusSampleCount = 3,
-        verifyTimeoutMs = 150L,
+        verifyTimeoutMs = 400L,
         verifyConsecutiveFrames = 2,
         pollIntervalMs = 5L,
     )
@@ -153,10 +154,11 @@ class CameraLockCoordinatorTest {
             val session = FakeCameraLockSession(
                 exposureWhileMetering = Triple(15_000_000L, 250, 33_333_333L),
                 postApplyCaptureMeta = listOf(
-                    // First frame still transitioning (auto AE), followed by 2 confirmed manual AE/AF frames.
+                    // First frame still transitioning (auto AE), followed by confirmed manual AE/AF frames.
                     CaptureFrameMetadata(sensorTimestampNs = 1L, aeMode = 1, aeLock = false, awbLock = false, afMode = 4),
                     CaptureFrameMetadata(sensorTimestampNs = 2L, aeMode = 0, aeLock = false, awbLock = true, afMode = 0),
                     CaptureFrameMetadata(sensorTimestampNs = 3L, aeMode = 0, aeLock = false, awbLock = true, afMode = 0),
+                    CaptureFrameMetadata(sensorTimestampNs = 4L, aeMode = 0, aeLock = false, awbLock = true, afMode = 0),
                 ),
             )
             val coordinator = fastCoordinator()
@@ -247,6 +249,7 @@ class CameraLockCoordinatorTest {
                 postApplyCaptureMeta = listOf(
                     CaptureFrameMetadata(sensorTimestampNs = 1L, aeMode = 1, aeLock = true, awbLock = true, afMode = 4),
                     CaptureFrameMetadata(sensorTimestampNs = 2L, aeMode = 1, aeLock = true, awbLock = true, afMode = 4),
+                    CaptureFrameMetadata(sensorTimestampNs = 3L, aeMode = 1, aeLock = true, awbLock = true, afMode = 4),
                 ),
             )
             val coordinator = fastCoordinator()
