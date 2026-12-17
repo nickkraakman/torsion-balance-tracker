@@ -51,6 +51,7 @@ class CameraController(
     private val context: Context,
 ) {
     private var cameraProvider: ProcessCameraProvider? = null
+    @Volatile
     private var camera: Camera? = null
     private var boundLifecycleOwner: LifecycleOwner? = null
     private var frameCallback: ((ImageProxy) -> Unit)? = null
@@ -65,6 +66,9 @@ class CameraController(
 
     var isLocked: Boolean = false
         private set
+
+    val isBound: Boolean
+        get() = camera != null
 
     var focusSampled: Boolean = false
         private set

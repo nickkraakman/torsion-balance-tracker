@@ -306,6 +306,7 @@ fun MainScreen(
             appMode = appMode,
             calStep = calStep,
             isRecording = appMode == AppMode.RECORDING,
+            cameraPermissionGranted = cameraPermissionGranted,
             onSetZero = { viewModel.setZeroFromLive() },
             onRecord = { showRecordDialog = true },
             onStop = { viewModel.stopRecording() },
@@ -374,6 +375,7 @@ private fun ControlBar(
     appMode: AppMode,
     calStep: CalibrationStep,
     isRecording: Boolean,
+    cameraPermissionGranted: Boolean,
     onSetZero: () -> Unit,
     onRecord: () -> Unit,
     onStop: () -> Unit,
@@ -421,7 +423,7 @@ private fun ControlBar(
                     if (isRecording) {
                         Button(onClick = onStop) { Text("Stop") }
                     } else {
-                        Button(onClick = onRecord) { Text("Record") }
+                        Button(onClick = onRecord, enabled = cameraPermissionGranted) { Text("Record") }
                     }
                     OutlinedButton(onClick = onMark, enabled = isRecording) { Text("MARK") }
                     OutlinedButton(onClick = onCalibrate) { Text("Calibrate") }

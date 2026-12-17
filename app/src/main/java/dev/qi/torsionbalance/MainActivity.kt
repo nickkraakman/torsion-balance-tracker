@@ -31,6 +31,7 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         cameraPermissionGranted = granted
+        viewModel.setCameraPermissionGranted(granted)
         if (!granted) {
             viewModel.reportCameraPermissionDenied()
         }
@@ -40,6 +41,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         viewModel.ensureOpenCv()
         cameraPermissionGranted = hasCameraPermission()
+        viewModel.setCameraPermissionGranted(cameraPermissionGranted)
 
         setContent {
             TorsionBalanceTheme {
@@ -53,6 +55,7 @@ class MainActivity : ComponentActivity() {
                         onRequestCameraPermission = { requestCameraPermission() },
                         onBindCamera = { previewView ->
                             lifecycleScope.launch {
+                                viewModel.onCameraSessionBinding()
                                 viewModel.cameraController.bind(
                                     lifecycleOwner = this@MainActivity,
                                     previewView = previewView,
@@ -90,9 +93,17 @@ class MainActivity : ComponentActivity() {
     private fun requestCameraPermission() {
         if (hasCameraPermission()) {
             cameraPermissionGranted = true
+            viewModel.setCameraPermissionGranted(true)
         } else {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val granted = hasCameraPermission()
+        cameraPermissionGranted = granted
+        viewModel.setCameraPermissionGranted(granted)
     }
 
     override fun onDestroy() {

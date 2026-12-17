@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.qi.torsionbalance.camera.CameraController
 import dev.qi.torsionbalance.camera.CameraLockRestoreCoordinator
+import dev.qi.torsionbalance.camera.CameraStreamReadiness
 import dev.qi.torsionbalance.camera.LockedCameraSettings
 import dev.qi.torsionbalance.camera.MeteringTarget
 import dev.qi.torsionbalance.camera.PreviewCoordinateMapper
@@ -132,6 +133,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val calibrationTransaction = CalibrationTransaction()
     private val cameraLockRestore = CameraLockRestoreCoordinator()
     private val postLockReseed = PostLockReseedCoordinator()
+    private val streamReadiness = CameraStreamReadiness()
     private val analyzedFrameSeq = AtomicLong(0L)
 
     private data class ActiveRecordingSession(
@@ -210,13 +212,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun ensureOpenCv(): Boolean {
-        if (openCvReady) return true
+        if (openCvReady) {
+            streamReadiness.setOpenCvReady(true)
+            return true
+        }
         openCvReady = OpenCVLoader.initDebug()
+        streamReadiness.setOpenCvReady(openCvReady)
         if (!openCvReady) {
             _openCvError.value = true
             _statusMessage.value = "OpenCV failed to load — tracking unavailable"
         }
         return openCvReady
+    }
+
+    fun setCameraPermissionGranted(granted: Boolean) {
+        streamReadiness.setCameraPermissionGranted(granted)
+    }
+
+    fun onCameraSessionBinding() {
+        streamReadiness.resetFrames()
     }
 
     private fun shouldTrack(cal: CalibrationState, mode: AppMode): Boolean = when (mode) {
@@ -246,6 +260,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         lastFrameWidth = gray.cols()
         lastFrameHeight = gray.rows()
+        streamReadiness.onFrameReceived()
 
         synchronized(grayLock) {
             if (cleared) {
@@ -915,6 +930,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _statusMessage.value = "Finalizing previous recording — please wait"
             return
         }
+        when (val streamCheck = streamReadiness.checkForRecording(isCameraBound = cameraController.isBound)) {
+            is CameraStreamReadiness.Check.NotReady -> {
+                _statusMessage.value = streamCheck.reason
+                return
+            }
+            CameraStreamReadiness.Check.Ready -> Unit
+        }
         val cal = _calibration.value
         when (val check = CalibrationValidation.validateForRecording(cal)) {
             is CalibrationValidation.RecordingCheck.Invalid -> {
@@ -1135,6 +1157,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun reportCameraPermissionDenied() {
+        streamReadiness.setCameraPermissionGranted(false)
         _statusMessage.value = "Camera permission required — tap Grant Access"
     }
 
