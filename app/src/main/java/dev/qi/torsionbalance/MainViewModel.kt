@@ -28,6 +28,7 @@ import dev.qi.torsionbalance.vision.MarkerTracker
 import dev.qi.torsionbalance.vision.RoiMath
 import dev.qi.torsionbalance.vision.SignNudgeDetector
 import dev.qi.torsionbalance.vision.YPlaneMat
+import dev.qi.torsionbalance.vision.ZeroCaptureAverager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,6 +51,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val tracker = MarkerTracker()
     private val flashDetector = FlashDetector()
+    private val zeroAverager = ZeroCaptureAverager()
 
     private val _calibration = MutableStateFlow(CalibrationState())
     val calibration: StateFlow<CalibrationState> = _calibration.asStateFlow()
@@ -254,6 +256,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         if (!shouldTrack(cal, mode)) {
             gray.release()
+            zeroAverager.reset()
             _tracking.value = null
             return
         }
@@ -281,6 +284,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         gray.release()
+        zeroAverager.record(result)
         _tracking.value = result
 
         result.displacementMmFilt?.let { d ->
@@ -420,6 +424,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             viewModelScope.launch { cameraController.unlock() }
         }
         tracker.reset()
+        zeroAverager.reset()
         trackerRestoredFromStore = false
         signNudgeDetector = null
         _calibration.value = calibrationTransaction.begin()
@@ -621,13 +626,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setZero() {
         if (rejectIfRecording()) return
-        val xRel = currentXRelPx() ?: run {
-            _statusMessage.value =
-                "Cannot zero — both markers must be visible (green/blue crosses on preview)"
-            return
+        val captured = when (val zeroResult = zeroAverager.captureZero()) {
+            is ZeroCaptureAverager.Result.Rejected -> {
+                _statusMessage.value = zeroResult.reason
+                return
+            }
+            is ZeroCaptureAverager.Result.Accepted -> zeroResult
         }
         viewModelScope.launch {
-            updateCalibrationField { it.copy(zeroXRelPx = xRel) }
+            updateCalibrationField { it.copy(zeroXRelPx = captured.zeroXRelPx) }
             tracker.resetKalman(0.0)
             resetMaxDeflection()
             if (_appMode.value == AppMode.CALIBRATE &&
@@ -635,9 +642,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ) {
                 clearScaleOverlay()
                 _calibrationStep.value = CalibrationStep.LOCK_CAMERA
-                _statusMessage.value = "Tap Lock Camera to fix exposure and focus"
+                _statusMessage.value = "Zero set (avg of ${captured.sampleCount} frames) — tap Lock Camera to fix exposure and focus"
             } else {
-                _statusMessage.value = "Zero position updated"
+                _statusMessage.value = "Zero position updated (avg of ${captured.sampleCount} frames)"
             }
         }
     }
@@ -885,16 +892,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setZeroFromLive() = setZero()
 
-    /** Relative arm offset in px; falls back to live marker positions when xRelPx is unset. */
-    private fun currentXRelPx(): Double? {
-        val tr = _tracking.value ?: return null
-        tr.xRelPx?.let { return it }
-        if (tr.arm.found && tr.reference.found) {
-            return (tr.arm.x - tr.reference.x).toDouble()
-        }
-        return null
-    }
-
     fun startRecording(name: String) {
         if (recordingLifecycle.isStopping) {
             _statusMessage.value = "Finalizing previous recording — please wait"
@@ -1086,6 +1083,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             calibrationStore.reset()
             cameraController.unlock()
             tracker.reset()
+            zeroAverager.reset()
             trackerRestoredFromStore = false
             signNudgeDetector = null
             _signSource.value = SignSource.NONE
