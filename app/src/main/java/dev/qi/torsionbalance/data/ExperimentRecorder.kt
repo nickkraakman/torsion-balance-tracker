@@ -14,12 +14,15 @@ import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-class ExperimentRecorder(private val context: Context) {
+class ExperimentRecorder(
+    private val context: Context,
+    private val experimentsDirOverride: File? = null,
+) {
 
     companion object {
         private const val FLUSH_INTERVAL_MS = 1000L
-        /** Nominal period used when a capture timestamp is missing mid-run. */
-        const val FALLBACK_FRAME_MS = 33L
+        /** Default nominal period used when no valid frame period has been observed yet. */
+        const val FALLBACK_FRAME_MS = CaptureTimestampClock.DEFAULT_FALLBACK_FRAME_MS
     }
 
     private val writerLock = Any()
@@ -30,9 +33,8 @@ class ExperimentRecorder(private val context: Context) {
     private var lastFlushMs: Long = 0L
     private var markCounter: Int = 0
     private var processedFrameIndex: Long = 0L
-    private var captureOriginNs: Long? = null
+    private val timestampClock = CaptureTimestampClock(FALLBACK_FRAME_MS)
     private var lastCaptureTimestampMs: Long = 0L
-    private var lastGoodCaptureNs: Long = 0L
     private var lastLedOn: Boolean? = null
     private var triggerAccumulator = TriggerRunAccumulator()
     private var lockWatch = CameraLockWatch()
@@ -44,6 +46,7 @@ class ExperimentRecorder(private val context: Context) {
         get() = synchronized(writerLock) { currentFile }
 
     fun experimentsDir(): File {
+        experimentsDirOverride?.let { return it.apply { mkdirs() } }
         val dir = context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOCUMENTS)
             ?: context.filesDir
         return File(dir, "TorsionBalance").apply { mkdirs() }
@@ -63,9 +66,8 @@ class ExperimentRecorder(private val context: Context) {
             sampleCount = 0
             markCounter = 0
             processedFrameIndex = 0L
-            captureOriginNs = null
+            timestampClock.reset()
             lastCaptureTimestampMs = 0L
-            lastGoodCaptureNs = 0L
             lastLedOn = null
             triggerAccumulator = TriggerRunAccumulator()
             lockWatch = CameraLockWatch(camera)
@@ -150,8 +152,7 @@ class ExperimentRecorder(private val context: Context) {
                     // ignore close errors during teardown
                 }
                 writer = null
-                captureOriginNs = null
-                lastGoodCaptureNs = 0L
+                timestampClock.reset()
             },
         )
         // ON edges are written before hold duration is known; stamp notes from the final summary.
@@ -170,27 +171,13 @@ class ExperimentRecorder(private val context: Context) {
 
     /**
      * Recording timeline from camera capture timestamps (ns).
-     * When [captureNs] is missing, reuses the last good timestamp + one frame period
-     * so a mid-run clock-domain switch cannot jump the timeline.
+     * When [captureNs] is missing, advances by the observed nominal frame period without
+     * anchoring the sensor-clock origin to 0, and keeps timestamps non-decreasing.
      */
     fun timestampMsForCapture(captureNs: Long): CaptureTimestampResult {
         synchronized(writerLock) {
             if (writer == null) return CaptureTimestampResult(0L, usedFallback = false)
-            if (captureNs > 0L) {
-                val origin = captureOriginNs ?: captureNs.also { captureOriginNs = it }
-                lastGoodCaptureNs = captureNs
-                val ms = ((captureNs - origin) / 1_000_000L).coerceAtLeast(0L)
-                return CaptureTimestampResult(ms, usedFallback = false)
-            }
-            // Missing capture timestamp: do not mix in elapsedRealtimeNanos (may be a
-            // different timebase than CameraX SENSOR timestamps).
-            val ms = if (captureOriginNs == null) {
-                captureOriginNs = 0L
-                0L
-            } else {
-                lastCaptureTimestampMs + FALLBACK_FRAME_MS
-            }
-            return CaptureTimestampResult(ms, usedFallback = true)
+            return timestampClock.nextTimestamp(captureNs)
         }
     }
 
