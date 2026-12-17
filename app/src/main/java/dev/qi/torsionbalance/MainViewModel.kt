@@ -25,6 +25,7 @@ import dev.qi.torsionbalance.vision.LedEdge
 import dev.qi.torsionbalance.vision.LedObservation
 import dev.qi.torsionbalance.vision.MarkerTrackLogic
 import dev.qi.torsionbalance.vision.MarkerTracker
+import dev.qi.torsionbalance.vision.PostLockReseedCoordinator
 import dev.qi.torsionbalance.vision.RoiMath
 import dev.qi.torsionbalance.vision.SignNudgeDetector
 import dev.qi.torsionbalance.vision.YPlaneMat
@@ -41,6 +42,7 @@ import org.opencv.android.OpenCVLoader
 import org.opencv.android.Utils
 import org.opencv.core.Mat
 import org.opencv.core.Rect
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -129,6 +131,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val calibrationTransaction = CalibrationTransaction()
     private val cameraLockRestore = CameraLockRestoreCoordinator()
+    private val postLockReseed = PostLockReseedCoordinator()
+    private val analyzedFrameSeq = AtomicLong(0L)
 
     @Volatile
     private var activeRecordingConfig: RecordingSessionConfig? = null
@@ -286,6 +290,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         gray.release()
         zeroAverager.record(result)
         _tracking.value = result
+        analyzedFrameSeq.incrementAndGet()
 
         result.displacementMmFilt?.let { d ->
             val cur = _maxDeflectionMm.value
@@ -714,27 +719,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun retuneBlobAreasAfterLock() {
-        val cal = _calibration.value
+        val seqAtLock = analyzedFrameSeq.get()
+        val settled = postLockReseed.awaitSettledTargets(
+            frameSeqAtLock = seqAtLock,
+            currentFrameSeq = { analyzedFrameSeq.get() },
+            latestTracking = { _tracking.value },
+            fallbackCalibration = { _calibration.value },
+        )
+        val targets = settled.targets
         val gray = borrowGrayClone() ?: return
         val (tunedArm, tunedRef) = withContext(Dispatchers.Default) {
             try {
-                val arm = tracker.autoTuneAreaFromTap(gray, cal.armSeedX, cal.armSeedY)
-                val ref = tracker.autoTuneAreaFromTap(gray, cal.refSeedX, cal.refSeedY)
-                tracker.seedFromFrame(gray, cal.armSeedX, cal.armSeedY, cal.refSeedX, cal.refSeedY)
+                val arm = tracker.autoTuneAreaFromTap(gray, targets.arm.x, targets.arm.y)
+                val ref = tracker.autoTuneAreaFromTap(gray, targets.reference.x, targets.reference.y)
+                tracker.seedFromFrame(
+                    gray = gray,
+                    armX = targets.arm.x,
+                    armY = targets.arm.y,
+                    refX = targets.reference.x,
+                    refY = targets.reference.y,
+                )
                 arm to ref
             } finally {
                 gray.release()
             }
         }
-        if (tunedArm != null || tunedRef != null) {
-            updateCalibrationField {
-                it.copy(
-                    blobAreaMin = tunedArm?.first ?: it.blobAreaMin,
-                    blobAreaMax = tunedArm?.second ?: it.blobAreaMax,
-                    refBlobAreaMin = tunedRef?.first ?: it.refBlobAreaMin,
-                    refBlobAreaMax = tunedRef?.second ?: it.refBlobAreaMax,
-                )
-            }
+        zeroAverager.reset()
+        updateCalibrationField {
+            it.copy(
+                armSeedX = if (targets.usedLiveArm) targets.arm.x else it.armSeedX,
+                armSeedY = if (targets.usedLiveArm) targets.arm.y else it.armSeedY,
+                refSeedX = if (targets.usedLiveReference) targets.reference.x else it.refSeedX,
+                refSeedY = if (targets.usedLiveReference) targets.reference.y else it.refSeedY,
+                blobAreaMin = tunedArm?.first ?: it.blobAreaMin,
+                blobAreaMax = tunedArm?.second ?: it.blobAreaMax,
+                refBlobAreaMin = tunedRef?.first ?: it.refBlobAreaMin,
+                refBlobAreaMax = tunedRef?.second ?: it.refBlobAreaMax,
+            )
         }
     }
 
